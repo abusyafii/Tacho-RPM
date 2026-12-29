@@ -251,7 +251,6 @@ python3 -m unittest discover -s tests -v
 
 ---
 
-## Author & License
+## License
 
-Created and maintained by **[Abu Syafii (@abusyafii)](https://github.com/abusyafii)**.  
 Released under the [MIT License](LICENSE).
