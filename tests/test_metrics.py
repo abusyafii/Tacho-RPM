@@ -1,5 +1,7 @@
-"""Unit tests for native Linux resource metrics collection and formatting."""
+"""Unit tests for native Linux resource & process metrics collection and formatting."""
 
+import os
+import signal
 import unittest
 
 from tray_monitor.metrics import (
@@ -7,9 +9,10 @@ from tray_monitor.metrics import (
     CpuSample,
     DiskMetrics,
     MemoryMetrics,
-    MetricsHistory,
     NetInterfaceMetrics,
     NetworkMetrics,
+    ProcessInfo,
+    ProcessSummary,
     ResourceSnapshot,
     SystemMetricsCollector,
     compute_cpu_percent,
@@ -19,7 +22,9 @@ from tray_monitor.metrics import (
     parse_proc_meminfo,
     parse_proc_mounts,
     parse_proc_net_dev,
+    parse_proc_pid_stat,
     parse_proc_stat,
+    send_process_signal,
 )
 
 
@@ -54,6 +59,12 @@ tmpfs /run tmpfs rw,nosuid,nodev 0 0
 /dev/sdb1 /mnt/My\\040Data ext4 rw,relatime 0 0
 """
 
+SAMPLE_BTRFS_MOUNTS = """\
+/dev/nvme0n1p2 / btrfs rw,relatime,subvolid=256,subvol=/@ 0 0
+/dev/nvme0n1p2 /home btrfs rw,relatime,subvolid=257,subvol=/@home 0 0
+/dev/nvme0n1p2 /mnt/bind-home btrfs rw,relatime,subvolid=257,subvol=/@home 0 0
+"""
+
 SAMPLE_PROC_NET_DEV = """\
 Inter-|   Receive                                                |  Transmit
  face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
@@ -63,6 +74,12 @@ veth12ab:  5555       5    0    0    0     0          0         0     4444      
 wlp3s0: 1048576     900    0    0    0     0          0         0   524288     400    0    0    0     0       0          0
 enp0s25:      0       0    0    0    0     0          0         0        0       0    0    0    0     0       0          0
 """
+
+SAMPLE_PID_STAT_PARENS = (
+    "4242 (Web Content (1)) S 1000 4242 4242 0 -1 4194304 "
+    "100 0 0 0 350 120 0 0 20 0 12 0 9999 104857600 2048 "
+    "18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0"
+)
 
 
 class TestMetricsParsing(unittest.TestCase):
@@ -102,6 +119,43 @@ class TestMetricsParsing(unittest.TestCase):
                 ("/dev/sdb1", "/mnt/My Data", "ext4"),
             ],
         )
+
+    def test_parse_proc_mounts_preserves_distinct_btrfs_subvolumes(self) -> None:
+        mounts = parse_proc_mounts(SAMPLE_BTRFS_MOUNTS)
+        self.assertEqual(
+            mounts,
+            [
+                ("/dev/nvme0n1p2", "/", "btrfs"),
+                ("/dev/nvme0n1p2", "/home", "btrfs"),
+            ],
+        )
+
+    def test_parse_proc_pid_stat_with_spaces_and_parentheses(self) -> None:
+        sample = parse_proc_pid_stat(SAMPLE_PID_STAT_PARENS, page_size=4096)
+        self.assertIsNotNone(sample)
+        assert sample is not None
+        self.assertEqual(sample.pid, 4242)
+        self.assertEqual(sample.name, "Web Content (1)")
+        self.assertEqual(sample.state, "S")
+        self.assertEqual(sample.utime, 350)
+        self.assertEqual(sample.stime, 120)
+        self.assertEqual(sample.total_ticks, 470)
+        self.assertEqual(sample.num_threads, 12)
+        self.assertEqual(sample.rss_bytes, 2048 * 4096)
+
+    def test_process_summary_top_helpers_and_signal_guard(self) -> None:
+        p1 = ProcessInfo(101, "alpha", "alice", "R", 42.0, 100_000, 1.0, 2, "alpha --run")
+        p2 = ProcessInfo(102, "beta", "alice", "S", 5.0, 900_000, 9.0, 4, "beta")
+        p3 = ProcessInfo(103, "gamma", "root", "S", 12.0, 500_000, 5.0, 1, "gamma")
+        summary = ProcessSummary(total_count=3, running_count=1, sleeping_count=2, processes=(p1, p2, p3))
+
+        self.assertEqual([p.pid for p in summary.top_cpu(2)], [101, 103])
+        self.assertEqual([p.pid for p in summary.top_memory(2)], [102, 103])
+
+        ok1, _ = send_process_signal(1, signal.SIGTERM)
+        self.assertFalse(ok1)
+        ok_self, _ = send_process_signal(os.getpid(), signal.SIGTERM)
+        self.assertFalse(ok_self)
 
     def test_format_bytes(self) -> None:
         self.assertEqual(format_bytes(512), "512 B")
@@ -168,6 +222,8 @@ class TestMetricsParsing(unittest.TestCase):
             self.assertGreater(len(snap.disks), 0)
             self.assertGreaterEqual(snap.network.rx_bytes_per_sec, 0.0)
             self.assertGreaterEqual(snap.network.tx_bytes_per_sec, 0.0)
+            self.assertGreater(snap.processes.total_count, 0)
+            self.assertGreater(len(snap.processes.processes), 0)
         self.assertEqual(len(collector.history.cpu), 3)
         self.assertEqual(len(collector.history.ram), 3)
         self.assertEqual(len(collector.history.disk), 3)

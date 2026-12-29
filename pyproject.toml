@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tacho-rpm"
+version = "2.0.0"
+description = "Tacho-RPM — Resources & Processes Monitor for the Linux system tray (Wayland & X11)"
+readme = "README.md"
+requires-python = ">=3.8"
+dependencies = []
+keywords = ["linux", "system-tray", "resource-monitor", "process-monitor", "dbus", "gtk3", "wayland"]
+classifiers = [
+    "Environment :: X11 Applications :: GTK",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.8",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: System :: Monitoring",
+]
+
+[project.scripts]
+tacho-rpm = "tray_monitor.app:main"
+
+[tool.setuptools.packages.find]
+include = ["tray_monitor*"]

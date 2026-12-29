@@ -1,4 +1,4 @@
-"""Dynamic Tacho V2 tray icon and static app icon renderer for Tacho RM."""
+"""Dynamic Tacho V2 tray icon and static app icon renderer for Tacho-RPM."""
 
 from __future__ import annotations
 
@@ -152,18 +152,41 @@ def rgba_image_to_argb32_bytes(img: Image.Image) -> bytes:
     return argb.tobytes()
 
 
+@lru_cache(maxsize=128)
+def _render_icon_pixmaps_cached(
+    needle_bucket: int,
+    critical: bool,
+    sizes: Tuple[int, ...],
+) -> Tuple[Tuple[int, int, bytes], ...]:
+    """Render and cache StatusNotifierItem ARGB32 pixmaps by quantized needle bucket."""
+    pixmaps: List[Tuple[int, int, bytes]] = []
+    for sz in sizes:
+        surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, sz, sz)
+        cr = cairo.Context(surface)
+        _draw_tacho_v2(cr, size=sz, needle_percent=float(needle_bucket), critical=critical)
+        img = _cairo_surface_to_rgba_image(surface)
+        pixmaps.append((sz, sz, rgba_image_to_argb32_bytes(img)))
+    return tuple(pixmaps)
+
+
 def render_icon_pixmaps(
     cpu_pct: float,
     ram_pct: float,
     disk_pct: float,
     sizes: Tuple[int, ...] = (24, 48),
+    cpu_crit: float = 85.0,
+    ram_crit: float = 85.0,
+    disk_crit: float = 85.0,
 ) -> List[Tuple[int, int, bytes]]:
-    """Render StatusNotifierItem IconPixmap array: list of (width, height, argb32_bytes)."""
-    pixmaps: List[Tuple[int, int, bytes]] = []
-    for sz in sizes:
-        img = render_tray_image(cpu_pct, ram_pct, disk_pct, size=sz)
-        pixmaps.append((sz, sz, rgba_image_to_argb32_bytes(img)))
-    return pixmaps
+    """Render StatusNotifierItem IconPixmap array: list of (width, height, argb32_bytes).
+
+    Quantizes the needle angle into 2% buckets with LRU caching to avoid redundant
+    Cairo rasterization and unnecessary D-Bus NewIcon signals on every polling tick.
+    """
+    needle_val = max(0.0, min(100.0, max(cpu_pct, ram_pct * 0.65)))
+    needle_bucket = max(0, min(100, int(round(needle_val / 2.0) * 2)))
+    critical = (cpu_pct >= cpu_crit) or (ram_pct >= ram_crit) or (disk_pct >= disk_crit)
+    return list(_render_icon_pixmaps_cached(needle_bucket, critical, tuple(sizes)))
 
 
 def save_static_app_icon(path: str, size: int = 256) -> None:
@@ -302,6 +325,55 @@ def render_menu_net_png(rx_bytes_per_sec: float, tx_bytes_per_sec: float, size: 
     rx_active = rx_bytes_per_sec >= 1024.0
     tx_active = tx_bytes_per_sec >= 1024.0
     return _render_menu_net_png_cached(rx_active, tx_active, size)
+
+
+@lru_cache(maxsize=6)
+def _render_menu_proc_png_cached(severity: str, size: int) -> bytes:
+    """Render a crisp 3-row process list indicator PNG for DBusMenu."""
+    surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, size, size)
+    cr = cairo.Context(surface)
+    s = float(size)
+
+    if severity == "crit":
+        accent = (0.937, 0.267, 0.267, 1.0)
+    elif severity == "warn":
+        accent = (0.961, 0.620, 0.043, 1.0)
+    else:
+        accent = (0.220, 0.741, 0.973, 1.0)
+
+    muted = (0.78, 0.84, 0.90, 0.82)
+    cr.set_line_cap(cairo.LINE_CAP_ROUND)
+    sw = max(2.2, s * 0.115)
+    cr.set_line_width(sw)
+
+    rows = (
+        (0.28, accent, 0.82),
+        (0.50, muted, 0.70),
+        (0.72, muted, 0.56),
+    )
+    for y_frac, col, end_x in rows:
+        y = s * y_frac
+        cr.set_source_rgba(*col)
+        cr.arc(s * 0.22, y, sw * 0.48, 0, 2 * math.pi)
+        cr.fill()
+        cr.move_to(s * 0.38, y)
+        cr.line_to(s * end_x, y)
+        cr.stroke()
+
+    buf = io.BytesIO()
+    surface.write_to_png(buf)
+    return buf.getvalue()
+
+
+def render_menu_proc_png(top_cpu_percent: float = 0.0, size: int = 32) -> bytes:
+    """Return PNG bytes for a crisp process-monitor row icon."""
+    if top_cpu_percent >= 60.0:
+        sev = "crit"
+    elif top_cpu_percent >= 30.0:
+        sev = "warn"
+    else:
+        sev = "ok"
+    return _render_menu_proc_png_cached(sev, size)
 
 
 def format_progress_bar(percent: float, width: int = 10) -> str:

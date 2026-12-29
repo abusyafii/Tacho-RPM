@@ -1,7 +1,7 @@
 """End-to-end D-Bus integration tests for StatusNotifierItem + DBusMenu.
 
 Uses an isolated D-Bus session (via dbus-run-session), a mock
-org.kde.StatusNotifierWatcher, and spawns the real tacho-rm
+org.kde.StatusNotifierWatcher, and spawns the real tacho-rpm
 process to verify full IPC compatibility with ubuntu-appindicators / KDE / Waybar.
 """
 
@@ -27,11 +27,14 @@ from gi.repository import Gio, GLib
 
 from tray_monitor import __bus_name__
 from tray_monitor.app import (
+    ID_ALERTS,
     ID_FORMAT_DETAILED,
     ID_FORMAT_ICON_ONLY,
     ID_FORMAT_SHOW_NET,
     ID_NET,
+    ID_PROC,
     ID_QUIT,
+    ID_TOP_PROC_MENU,
 )
 from tray_monitor.config import load_config
 from tray_monitor.dbus_sni import (
@@ -58,7 +61,7 @@ WATCHER_XML = '''
 
 project_dir = sys.argv[1]
 config_dir = sys.argv[2]
-exec_path = os.path.join(project_dir, "tacho-rm")
+exec_path = os.path.join(project_dir, "tacho-rpm")
 
 conn = Gio.bus_get_sync(Gio.BusType.SESSION, None)
 registered = []
@@ -110,7 +113,7 @@ child_env["XDG_CONFIG_HOME"] = config_dir
 child_env["PYTHONPATH"] = project_dir
 
 app_proc = subprocess.Popen(
-    [sys.executable, exec_path, "--interval", "1", "--format", "compact"],
+    [sys.executable, exec_path, "--interval", "1", "--format", "compact", "--no-alerts"],
     env=child_env,
     stdout=subprocess.PIPE,
     stderr=subprocess.PIPE,
@@ -121,7 +124,6 @@ try:
     assert reg_event.wait(timeout=5.0), (
         f"App did not register with StatusNotifierWatcher (poll={app_proc.poll()})"
     )
-    # Give initial 120ms metric tick time to run
     time.sleep(0.45)
 
     def get_sni_prop(prop_name):
@@ -150,7 +152,8 @@ try:
         3000,
         None,
     ).unpack()[0]
-    assert all_props["Id"] == "tacho-rm"
+    assert all_props["Id"] == "tacho-rpm"
+    assert all_props["Title"] == "Tacho-RPM"
     assert all_props["Status"] == "Active"
     assert all_props["Menu"] == MENU_OBJECT_PATH
     assert all_props["IconName"] == ""
@@ -160,6 +163,8 @@ try:
 
     label_compact = get_sni_prop("XAyatanaLabel")
     assert "CPU" in label_compact and "RAM" in label_compact and "DSK" in label_compact and "↓" in label_compact, label_compact
+    guide_with_net = get_sni_prop("XAyatanaLabelGuide")
+    assert "↓" in guide_with_net, guide_with_net
 
     pixmaps = get_sni_prop("IconPixmap")
     assert len(pixmaps) == 2, f"Expected 2 pixmap sizes, got {len(pixmaps)}"
@@ -167,10 +172,10 @@ try:
     assert pixmaps[1][0] == 48 and pixmaps[1][1] == 48 and len(pixmaps[1][2]) == 48 * 48 * 4
 
     tooltip = get_sni_prop("ToolTip")
-    assert tooltip[2] == "Tacho RM"
-    assert "CPU:" in tooltip[3] and "RAM:" in tooltip[3] and "Network" in tooltip[3]
+    assert tooltip[2] == "Tacho-RPM"
+    assert "CPU:" in tooltip[3] and "RAM:" in tooltip[3] and "Network" in tooltip[3] and "Processes:" in tooltip[3]
 
-    # 2. Verify DBusMenu GetLayout (exact call made by ubuntu-appindicators) including submenus
+    # 2. Verify DBusMenu GetLayout including Processes, Format, and Interval submenus
     layout_res = conn.call_sync(
         __bus_name__,
         MENU_OBJECT_PATH,
@@ -185,8 +190,9 @@ try:
     revision, root_layout = layout_res.unpack()
     assert revision >= 1
     assert root_layout[0] == 0
-    assert len(root_layout[2]) >= 8, f"Expected full menu tree, got {len(root_layout[2])}"
+    assert len(root_layout[2]) >= 10, f"Expected full menu tree, got {len(root_layout[2])}"
     submenu_map = {child[0]: child for child in root_layout[2]}
+    assert ID_TOP_PROC_MENU in submenu_map and len(submenu_map[ID_TOP_PROC_MENU][2]) == 6, "Processes submenu should have 5 top slots + Open Process Monitor"
     assert 210 in submenu_map and len(submenu_map[210][2]) == 5, "Format submenu should have 3 formats + sep + Show Network"
     assert 220 in submenu_map and len(submenu_map[220][2]) == 4, "Interval submenu should have 4 options"
 
@@ -196,7 +202,7 @@ try:
         MENU_OBJECT_PATH,
         DBUSMENU_INTERFACE,
         "GetGroupProperties",
-        GLib.Variant("(aias)", ([2, 3, ID_NET, 200], [])),
+        GLib.Variant("(aias)", ([2, 3, ID_NET, ID_PROC, 200], [])),
         GLib.VariantType.new("(a(ia{sv}))"),
         Gio.DBusCallFlags.NONE,
         3000,
@@ -206,12 +212,15 @@ try:
     assert "CPU" in group_props[2]["label"] and "%" in group_props[2]["label"]
     assert "RAM" in group_props[3]["label"] and "%" in group_props[3]["label"]
     assert "NET" in group_props[ID_NET]["label"] and "↓" in group_props[ID_NET]["label"] and "↑" in group_props[ID_NET]["label"]
+    assert group_props[ID_PROC]["label"].startswith("PRC ")
     assert len(group_props[2]["label"]) <= 28, f"CPU label too wide: {group_props[2]['label']!r}"
     assert len(group_props[3]["label"]) <= 28, f"RAM label too wide: {group_props[3]['label']!r}"
     assert len(group_props[ID_NET]["label"]) <= 28, f"NET label too wide: {group_props[ID_NET]['label']!r}"
+    assert len(group_props[ID_PROC]["label"]) <= 30, f"PRC label too wide: {group_props[ID_PROC]['label']!r}"
     assert group_props[2]["enabled"] is True
     assert bytes(group_props[2]["icon-data"]).startswith(b"\x89PNG"), "CPU item must expose PNG icon-data"
     assert bytes(group_props[ID_NET]["icon-data"]).startswith(b"\x89PNG"), "NET item must expose PNG icon-data"
+    assert bytes(group_props[ID_PROC]["icon-data"]).startswith(b"\x89PNG"), "PRC item must expose PNG icon-data"
     assert group_props[200]["type"] == "separator"
 
     prop_res = conn.call_sync(
@@ -257,7 +266,7 @@ try:
     assert "|" in label_detailed and "/" in label_detailed, f"Unexpected detailed label: {label_detailed}"
     assert load_config(base_dir=config_dir).label_format == "detailed"
 
-    # 4b. Toggle Show Network off via DBusMenu Event("clicked")
+    # 4b. Toggle Show Network off via DBusMenu Event("clicked") & verify guide shrinks
     conn.call_sync(
         __bus_name__,
         MENU_OBJECT_PATH,
@@ -271,8 +280,25 @@ try:
     )
     time.sleep(0.2)
     label_no_net = get_sni_prop("XAyatanaLabel")
+    guide_no_net = get_sni_prop("XAyatanaLabelGuide")
     assert "↓" not in label_no_net and "↑" not in label_no_net, f"Network should be hidden: {label_no_net}"
+    assert "↓" not in guide_no_net and "↑" not in guide_no_net, f"Label guide should exclude net: {guide_no_net}"
     assert load_config(base_dir=config_dir).show_net_in_tray is False
+
+    # 4c. Toggle Alerts on via DBusMenu Event("clicked") (was started with --no-alerts)
+    conn.call_sync(
+        __bus_name__,
+        MENU_OBJECT_PATH,
+        DBUSMENU_INTERFACE,
+        "Event",
+        GLib.Variant("(isvu)", (ID_ALERTS, "clicked", GLib.Variant("i", 0), 0)),
+        None,
+        Gio.DBusCallFlags.NONE,
+        3000,
+        None,
+    )
+    time.sleep(0.2)
+    assert load_config(base_dir=config_dir).alerts_enabled is True
 
     # 5. Trigger format change to "icon-only"
     conn.call_sync(

@@ -1,6 +1,7 @@
-"""Tacho RM — lightweight Linux system tray monitor for CPU, RAM, Storage, and Network."""
+"""Tacho-RPM — Resources & Processes Monitor for the Linux system tray."""
 
-__app_name__ = "Tacho RM"
-__app_id__ = "tacho-rm"
-__bus_name__ = "io.github.tachorm.App"
-__version__ = "1.0.0"
+__app_name__ = "Tacho-RPM"
+__app_subtitle__ = "Resources & Processes Monitor"
+__app_id__ = "tacho-rpm"
+__bus_name__ = "io.github.tachorpm.App"
+__version__ = "2.0.0"

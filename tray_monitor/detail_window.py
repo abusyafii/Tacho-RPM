@@ -1,24 +1,32 @@
-"""GTK 3 + Cairo live resource monitor detail window.
+"""GTK 3 + Cairo live resource & process monitor detail window.
 
-Opened on demand from the tray dropdown menu ("Open Detailed Monitor...") or
-via the `--window` CLI flag. Closing the window hides it without exiting the
-tray monitor.
+Opened on demand from the tray dropdown menu ("Detail Monitor" / "Processes")
+or via the `--window` / `--processes` CLI flags. Closing the window hides it
+without exiting the tray monitor.
 """
 
 from __future__ import annotations
 
 import os
-from typing import Callable, List, Optional, Sequence
+import signal
+from typing import Callable, List, Optional, Sequence, Tuple
 
 import cairo
 import gi
 
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
-from gi.repository import Gdk, Gtk  # noqa: E402
+from gi.repository import Gdk, Gtk, Pango  # noqa: E402
 
-from . import __app_name__, __version__
-from .metrics import MetricsHistory, ResourceSnapshot, format_bytes, format_rate
+from . import __app_name__, __app_subtitle__, __version__
+from .metrics import (
+    MetricsHistory,
+    ProcessInfo,
+    ResourceSnapshot,
+    format_bytes,
+    format_rate,
+    send_process_signal,
+)
 
 
 CSS_STYLE = b"""
@@ -55,6 +63,25 @@ window.rm-window {
     font-size: 11px;
     color: #cbd5e1;
 }
+.rm-proc-tree {
+    background-color: #0f172a;
+    color: #e2e8f0;
+    font-size: 12px;
+}
+.rm-proc-tree:selected {
+    background-color: #0284c7;
+    color: #ffffff;
+}
+button.rm-btn-warn {
+    background-color: #b45309;
+    color: #ffffff;
+    border-radius: 6px;
+}
+button.rm-btn-danger {
+    background-color: #b91c1c;
+    color: #ffffff;
+    border-radius: 6px;
+}
 progressbar trough {
     min-height: 7px;
     border-radius: 4px;
@@ -78,6 +105,42 @@ progressbar.level-swap progress {
 }
 """
 
+PROCESS_SORT_MODES = ("cpu", "memory", "pid", "name")
+
+
+def filter_and_sort_processes(
+    processes: Sequence[ProcessInfo],
+    query: str = "",
+    sort_by: str = "cpu",
+    limit: int = 200,
+) -> List[ProcessInfo]:
+    """Filter processes by case-insensitive substring match and sort by the chosen metric."""
+    needle = query.strip().lower()
+    if needle:
+        filtered = [
+            p
+            for p in processes
+            if needle in p.name.lower()
+            or needle in p.cmdline.lower()
+            or needle in p.user.lower()
+            or needle in str(p.pid)
+        ]
+    else:
+        filtered = list(processes)
+
+    if sort_by == "memory":
+        filtered.sort(key=lambda p: (p.memory_bytes, p.cpu_percent, -p.pid), reverse=True)
+    elif sort_by == "pid":
+        filtered.sort(key=lambda p: p.pid)
+    elif sort_by == "name":
+        filtered.sort(key=lambda p: (p.name.lower(), p.pid))
+    else:
+        filtered.sort(key=lambda p: (p.cpu_percent, p.memory_bytes, -p.pid), reverse=True)
+
+    if limit > 0:
+        return filtered[:limit]
+    return filtered
+
 
 def _apply_level_class(bar: Gtk.ProgressBar, percent: float, override: Optional[str] = None) -> None:
     ctx = bar.get_style_context()
@@ -96,7 +159,7 @@ def _apply_level_class(bar: Gtk.ProgressBar, percent: float, override: Optional[
 class SparklineChart(Gtk.DrawingArea):
     """Smooth Cairo rolling area/line graph for 0..100% resource history."""
 
-    def __init__(self, line_rgb: tuple[float, float, float], maxlen: int = 60) -> None:
+    def __init__(self, line_rgb: Tuple[float, float, float], maxlen: int = 60) -> None:
         super().__init__()
         self._line_rgb = line_rgb
         self._maxlen = maxlen
@@ -192,8 +255,8 @@ class DualSparklineChart(Gtk.DrawingArea):
 
     def __init__(
         self,
-        rx_rgb: tuple[float, float, float] = (0.22, 0.74, 0.97),
-        tx_rgb: tuple[float, float, float] = (0.96, 0.62, 0.04),
+        rx_rgb: Tuple[float, float, float] = (0.22, 0.74, 0.97),
+        tx_rgb: Tuple[float, float, float] = (0.96, 0.62, 0.04),
         maxlen: int = 60,
     ) -> None:
         super().__init__()
@@ -214,7 +277,7 @@ class DualSparklineChart(Gtk.DrawingArea):
         self,
         cr: cairo.Context,
         samples: Sequence[float],
-        rgb: tuple[float, float, float],
+        rgb: Tuple[float, float, float],
         max_val: float,
         pad_x: float,
         pad_y: float,
@@ -307,25 +370,30 @@ class DualSparklineChart(Gtk.DrawingArea):
 
 
 class DetailMonitorWindow(Gtk.Window):
-    """Live GTK3 window showing CPU, RAM, Storage, and Network charts & details."""
+    """Live GTK3 window with Resources & Processes Monitor tabs."""
 
     def __init__(
         self,
         icon_path: Optional[str] = None,
         on_refresh_request: Optional[Callable[[], None]] = None,
     ) -> None:
-        super().__init__(title=__app_name__)
+        super().__init__(title=f"{__app_name__} — {__app_subtitle__}")
         self._on_refresh_request = on_refresh_request
-        self._core_bars: List[tuple[Gtk.Label, Gtk.ProgressBar]] = []
-        self._disk_signature: tuple[str, ...] = ()
-        self._disk_rows: List[tuple[Gtk.Label, Gtk.ProgressBar, Gtk.Label]] = []
-        self._net_signature: tuple[str, ...] = ()
-        self._net_rows: List[tuple[Gtk.Label, Gtk.Label]] = []
+        self._core_bars: List[Tuple[Gtk.Label, Gtk.ProgressBar]] = []
+        self._disk_signature: Tuple[str, ...] = ()
+        self._disk_rows: List[Tuple[Gtk.Label, Gtk.ProgressBar, Gtk.Label]] = []
+        self._net_signature: Tuple[str, ...] = ()
+        self._net_rows: List[Tuple[Gtk.Label, Gtk.Label]] = []
+        self._last_snapshot: Optional[ResourceSnapshot] = None
+        self._proc_query: str = ""
+        self._proc_sort_by: str = "cpu"
+        self._selected_pid: Optional[int] = None
+        self._selected_proc_name: str = ""
 
         self._install_css()
         self.get_style_context().add_class("rm-window")
-        self.set_default_size(560, 660)
-        self.set_border_width(12)
+        self.set_default_size(680, 680)
+        self.set_border_width(10)
         self.set_position(Gtk.WindowPosition.CENTER)
 
         if icon_path and os.path.exists(icon_path):
@@ -334,11 +402,21 @@ class DetailMonitorWindow(Gtk.Window):
             except Exception:
                 pass
 
-        # HeaderBar
+        # Stack for Resources / Processes tabs
+        self._stack = Gtk.Stack()
+        self._stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        self._stack.set_transition_duration(150)
+
+        # HeaderBar with StackSwitcher
         header = Gtk.HeaderBar()
         header.set_show_close_button(True)
         header.props.title = __app_name__
-        header.props.subtitle = f"CPU • RAM • Storage • Network (v{__version__})"
+        header.props.subtitle = f"{__app_subtitle__} (v{__version__})"
+
+        switcher = Gtk.StackSwitcher()
+        switcher.set_stack(self._stack)
+        header.set_custom_title(switcher)
+
         refresh_btn = Gtk.Button.new_from_icon_name("view-refresh-symbolic", Gtk.IconSize.BUTTON)
         refresh_btn.set_tooltip_text("Refresh now")
         refresh_btn.connect("clicked", self._on_refresh_clicked)
@@ -348,9 +426,20 @@ class DetailMonitorWindow(Gtk.Window):
         # Hide on close instead of terminating the tray daemon
         self.connect("delete-event", self._on_delete_event)
 
+        # Build Tabs
+        resources_page = self._build_resources_page()
+        processes_page = self._build_processes_page()
+
+        self._stack.add_titled(resources_page, "resources", "Resources")
+        self._stack.add_titled(processes_page, "processes", "Processes")
+        self.add(self._stack)
+
+        self.show_all()
+        self.hide()
+
+    def _build_resources_page(self) -> Gtk.Widget:
         scroll = Gtk.ScrolledWindow()
         scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        self.add(scroll)
 
         main_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         scroll.add(main_box)
@@ -450,8 +539,107 @@ class DetailMonitorWindow(Gtk.Window):
         net_card.pack_start(self._net_list_box, False, False, 2)
         main_box.pack_start(net_card, False, False, 0)
 
-        self.show_all()
-        self.hide()
+        return scroll
+
+    def _build_processes_page(self) -> Gtk.Widget:
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+
+        # Summary + filter card
+        top_card = self._make_card()
+        self._proc_summary_lbl = Gtk.Label(label="Processes: —")
+        self._proc_summary_lbl.set_xalign(0.0)
+        self._proc_summary_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        self._proc_summary_lbl.get_style_context().add_class("rm-meta")
+        top_card.pack_start(self._proc_summary_lbl, False, False, 0)
+
+        controls = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self._proc_search = Gtk.SearchEntry()
+        self._proc_search.set_placeholder_text("Filter by name, command, user, or PID...")
+        self._proc_search.connect("search-changed", self._on_proc_search_changed)
+        controls.pack_start(self._proc_search, True, True, 0)
+
+        self._proc_sort_combo = Gtk.ComboBoxText()
+        self._proc_sort_combo.append("cpu", "Sort: CPU %")
+        self._proc_sort_combo.append("memory", "Sort: Memory")
+        self._proc_sort_combo.append("pid", "Sort: PID")
+        self._proc_sort_combo.append("name", "Sort: Name")
+        self._proc_sort_combo.set_active_id("cpu")
+        self._proc_sort_combo.connect("changed", self._on_proc_sort_changed)
+        controls.pack_end(self._proc_sort_combo, False, False, 0)
+
+        top_card.pack_start(controls, False, False, 2)
+        page.pack_start(top_card, False, False, 0)
+
+        # Process TreeView inside ScrolledWindow
+        # Columns: pid, name, user, state, cpu_str, mem_str, mem_pct_str, threads, cmdline
+        self._proc_store = Gtk.ListStore(int, str, str, str, str, str, str, int, str)
+        self._proc_tree = Gtk.TreeView(model=self._proc_store)
+        self._proc_tree.set_headers_visible(True)
+        self._proc_tree.set_enable_search(False)
+        self._proc_tree.get_style_context().add_class("rm-proc-tree")
+
+        col_specs = [
+            ("PID", 0, 62, 1.0, False, "pid"),
+            ("Process", 1, 130, 0.0, False, "name"),
+            ("User", 2, 82, 0.0, False, None),
+            ("St", 3, 34, 0.5, False, None),
+            ("CPU %", 4, 68, 1.0, False, "cpu"),
+            ("Memory", 5, 82, 1.0, False, "memory"),
+            ("RAM %", 6, 62, 1.0, False, "memory"),
+            ("Thr", 7, 42, 1.0, False, None),
+            ("Command", 8, 180, 0.0, True, None),
+        ]
+        for title, col_idx, width, xalign, expand, sort_key in col_specs:
+            renderer = Gtk.CellRendererText()
+            renderer.set_property("xalign", xalign)
+            if col_idx in (1, 8):
+                renderer.set_property("ellipsize", Pango.EllipsizeMode.END)
+            column = Gtk.TreeViewColumn(title, renderer, text=col_idx)
+            column.set_resizable(True)
+            column.set_min_width(width)
+            column.set_expand(expand)
+            if sort_key is not None:
+                column.set_clickable(True)
+                column.connect("clicked", self._on_proc_column_clicked, sort_key)
+            self._proc_tree.append_column(column)
+
+        selection = self._proc_tree.get_selection()
+        selection.set_mode(Gtk.SelectionMode.SINGLE)
+        selection.connect("changed", self._on_proc_selection_changed)
+
+        tree_scroll = Gtk.ScrolledWindow()
+        tree_scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        tree_scroll.set_vexpand(True)
+        tree_scroll.add(self._proc_tree)
+
+        table_card = self._make_card()
+        table_card.pack_start(tree_scroll, True, True, 0)
+        page.pack_start(table_card, True, True, 0)
+
+        # Action footer
+        footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self._proc_status_lbl = Gtk.Label(label="Select a process to inspect or manage.")
+        self._proc_status_lbl.set_xalign(0.0)
+        self._proc_status_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        self._proc_status_lbl.get_style_context().add_class("rm-meta")
+        footer.pack_start(self._proc_status_lbl, True, True, 0)
+
+        self._term_btn = Gtk.Button(label="Terminate")
+        self._term_btn.set_tooltip_text("Send SIGTERM to selected process")
+        self._term_btn.get_style_context().add_class("rm-btn-warn")
+        self._term_btn.set_sensitive(False)
+        self._term_btn.connect("clicked", self._on_signal_clicked, signal.SIGTERM, "Terminate (SIGTERM)")
+        footer.pack_end(self._term_btn, False, False, 0)
+
+        self._kill_btn = Gtk.Button(label="Force Kill")
+        self._kill_btn.set_tooltip_text("Send SIGKILL to selected process")
+        self._kill_btn.get_style_context().add_class("rm-btn-danger")
+        self._kill_btn.set_sensitive(False)
+        self._kill_btn.connect("clicked", self._on_signal_clicked, signal.SIGKILL, "Force Kill (SIGKILL)")
+        footer.pack_end(self._kill_btn, False, False, 0)
+
+        page.pack_start(footer, False, False, 0)
+        return page
 
     @staticmethod
     def _install_css() -> None:
@@ -480,7 +668,71 @@ class DetailMonitorWindow(Gtk.Window):
         if self._on_refresh_request is not None:
             self._on_refresh_request()
 
-    def present_window(self) -> None:
+    def _on_proc_search_changed(self, entry: Gtk.SearchEntry) -> None:
+        self._proc_query = entry.get_text() or ""
+        if self._last_snapshot is not None:
+            self._update_processes_view(self._last_snapshot)
+
+    def _on_proc_sort_changed(self, combo: Gtk.ComboBoxText) -> None:
+        active = combo.get_active_id()
+        if active in PROCESS_SORT_MODES:
+            self._proc_sort_by = active
+            if self._last_snapshot is not None:
+                self._update_processes_view(self._last_snapshot)
+
+    def _on_proc_column_clicked(self, _col: Gtk.TreeViewColumn, sort_key: str) -> None:
+        if sort_key in PROCESS_SORT_MODES:
+            self._proc_sort_by = sort_key
+            self._proc_sort_combo.set_active_id(sort_key)
+
+    def _on_proc_selection_changed(self, selection: Gtk.TreeSelection) -> None:
+        model, tree_iter = selection.get_selected()
+        if tree_iter is not None:
+            pid = int(model.get_value(tree_iter, 0))
+            name = str(model.get_value(tree_iter, 1))
+            self._selected_pid = pid
+            self._selected_proc_name = name
+            can_signal = pid > 1 and pid != os.getpid()
+            self._term_btn.set_sensitive(can_signal)
+            self._kill_btn.set_sensitive(can_signal)
+            self._proc_status_lbl.set_text(f"Selected: PID {pid} ({name})")
+        else:
+            self._selected_pid = None
+            self._selected_proc_name = ""
+            self._term_btn.set_sensitive(False)
+            self._kill_btn.set_sensitive(False)
+
+    def _on_signal_clicked(self, _btn: Gtk.Button, sig: int, action_label: str) -> None:
+        if self._selected_pid is None:
+            return
+        pid = self._selected_pid
+        name = self._selected_proc_name
+
+        dialog = Gtk.MessageDialog(
+            transient_for=self,
+            flags=Gtk.DialogFlags.MODAL,
+            message_type=Gtk.MessageType.WARNING,
+            buttons=Gtk.ButtonsType.OK_CANCEL,
+            text=f"{action_label} process '{name}' (PID {pid})?",
+        )
+        dialog.format_secondary_text(
+            "Unsaved work in this process may be lost."
+            if sig == signal.SIGKILL
+            else "The process will be asked to exit gracefully."
+        )
+        response = dialog.run()
+        dialog.destroy()
+        if response != Gtk.ResponseType.OK:
+            return
+
+        ok, msg = send_process_signal(pid, sig)
+        self._proc_status_lbl.set_text(msg)
+        if ok and self._on_refresh_request is not None:
+            self._on_refresh_request()
+
+    def present_window(self, tab: Optional[str] = None) -> None:
+        if tab in ("resources", "processes"):
+            self._stack.set_visible_child_name(tab)
         self.show_all()
         self.present()
 
@@ -552,8 +804,53 @@ class DetailMonitorWindow(Gtk.Window):
             self._net_rows.append((name_lbl, rate_lbl))
         self._net_list_box.show_all()
 
+    def _update_processes_view(self, snapshot: ResourceSnapshot) -> None:
+        ps = snapshot.processes
+        top_cpu = ps.top_cpu(1)
+        top_mem = ps.top_memory(1)
+        top_cpu_str = f"  •  Top CPU: {top_cpu[0].name} ({top_cpu[0].cpu_percent:.1f}%)" if top_cpu else ""
+        top_mem_str = (
+            f"  •  Top RAM: {top_mem[0].name} ({format_bytes(top_mem[0].memory_bytes, short=True)})"
+            if top_mem
+            else ""
+        )
+        self._proc_summary_lbl.set_text(
+            f"Total: {ps.total_count}  •  Running: {ps.running_count}  •  "
+            f"Sleeping: {ps.sleeping_count}{top_cpu_str}{top_mem_str}"
+        )
+
+        visible_procs = filter_and_sort_processes(
+            ps.processes,
+            query=self._proc_query,
+            sort_by=self._proc_sort_by,
+            limit=200,
+        )
+
+        keep_pid = self._selected_pid
+        self._proc_store.clear()
+        restore_iter = None
+        for proc in visible_procs:
+            it = self._proc_store.append([
+                proc.pid,
+                proc.name,
+                proc.user,
+                proc.state,
+                f"{proc.cpu_percent:.1f}%",
+                format_bytes(proc.memory_bytes, short=True),
+                f"{proc.memory_percent:.1f}%",
+                proc.num_threads,
+                proc.cmdline[:160],
+            ])
+            if keep_pid is not None and proc.pid == keep_pid:
+                restore_iter = it
+
+        if restore_iter is not None:
+            self._proc_tree.get_selection().select_iter(restore_iter)
+
     def update(self, snapshot: ResourceSnapshot, history: MetricsHistory) -> None:
         """Update all widgets from the latest ResourceSnapshot."""
+        self._last_snapshot = snapshot
+
         # CPU
         cpu = snapshot.cpu
         self._cpu_value.set_text(f"{cpu.percent:.1f}%")
@@ -600,7 +897,11 @@ class DetailMonitorWindow(Gtk.Window):
         self._ensure_disk_rows(snapshot)
         for idx, disk in enumerate(snapshot.disks):
             top, bar, meta = self._disk_rows[idx]
-            primary_tag = " [Primary]" if snapshot.primary_disk and disk.mountpoint == snapshot.primary_disk.mountpoint else ""
+            primary_tag = (
+                " [Primary]"
+                if snapshot.primary_disk and disk.mountpoint == snapshot.primary_disk.mountpoint
+                else ""
+            )
             top.set_text(f"{disk.mountpoint}{primary_tag}  ({disk.device} • {disk.fstype})")
             bar.set_fraction(max(0.0, min(1.0, disk.percent / 100.0)))
             _apply_level_class(bar, disk.percent)
@@ -636,3 +937,6 @@ class DetailMonitorWindow(Gtk.Window):
                 f"↑{format_rate(iface.tx_bytes_per_sec, short=True)}   "
                 f"(Total ↓{format_bytes(iface.rx_total_bytes, short=True)} ↑{format_bytes(iface.tx_total_bytes, short=True)})"
             )
+
+        # Processes tab
+        self._update_processes_view(snapshot)

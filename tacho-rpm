@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Executable entrypoint for Tacho RM."""
+"""Executable entrypoint for Tacho-RPM (Resources & Processes Monitor)."""
 
 import os
 import sys

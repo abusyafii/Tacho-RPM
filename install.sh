@@ -2,12 +2,15 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
-APP_ID="tacho-rm"
-LEGACY_APP_ID="tray-resource-monitor"
-APP_NAME="Tacho RM"
+APP_ID="tacho-rpm"
+LEGACY_APP_IDS=("tacho-rm" "tray-resource-monitor")
+APP_NAME="Tacho-RPM"
+APP_SUBTITLE="Resources & Processes Monitor"
 BIN_DIR="${HOME}/.local/bin"
-APPS_DIR="${HOME}/.local/share/applications"
-AUTOSTART_DIR="${HOME}/.config/autostart"
+XDG_DATA_HOME="${XDG_DATA_HOME:-${HOME}/.local/share}"
+XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-${HOME}/.config}"
+APPS_DIR="${XDG_DATA_HOME}/applications"
+AUTOSTART_DIR="${XDG_CONFIG_HOME}/autostart"
 ICON_PATH="${SCRIPT_DIR}/assets/${APP_ID}.png"
 EXEC_SRC="${SCRIPT_DIR}/${APP_ID}"
 EXEC_LINK="${BIN_DIR}/${APP_ID}"
@@ -25,12 +28,24 @@ EOF
 
 ensure_icon() {
     mkdir -p "${SCRIPT_DIR}/assets"
-    python3 -c "
+    python3 - "${SCRIPT_DIR}" "${ICON_PATH}" <<'PY'
 import sys
-sys.path.insert(0, '${SCRIPT_DIR}')
+sys.path.insert(0, sys.argv[1])
 from tray_monitor.icon_renderer import save_static_app_icon
-save_static_app_icon('${ICON_PATH}', size=256)
-"
+save_static_app_icon(sys.argv[2], size=256)
+PY
+}
+
+cleanup_legacy() {
+    local mode="$1"
+    for legacy in "${LEGACY_APP_IDS[@]}"; do
+        if [[ "${mode}" == "install" || "${mode}" == "uninstall" ]]; then
+            rm -f "${BIN_DIR}/${legacy}" "${APPS_DIR}/${legacy}.desktop"
+        fi
+        if [[ "${mode}" == "autostart" || "${mode}" == "no-autostart" || "${mode}" == "uninstall" ]]; then
+            rm -f "${AUTOSTART_DIR}/${legacy}.desktop"
+        fi
+    done
 }
 
 write_desktop_file() {
@@ -41,7 +56,8 @@ write_desktop_file() {
 [Desktop Entry]
 Type=Application
 Name=${APP_NAME}
-Comment=Real-time CPU, RAM, Storage, and Network monitor in the system tray
+GenericName=${APP_SUBTITLE}
+Comment=Real-time CPU, RAM, Storage, Network, and Process monitor in the system tray
 Exec=${EXEC_LINK}
 Icon=${ICON_PATH}
 Terminal=false
@@ -62,7 +78,7 @@ case "${cmd}" in
         chmod +x "${EXEC_SRC}"
         ensure_icon
         mkdir -p "${BIN_DIR}" "${APPS_DIR}"
-        rm -f "${BIN_DIR}/${LEGACY_APP_ID}" "${APPS_DIR}/${LEGACY_APP_ID}.desktop"
+        cleanup_legacy install
         ln -sf "${EXEC_SRC}" "${EXEC_LINK}"
         write_desktop_file "${APPS_DIR}/${APP_ID}.desktop" 0
         echo "Installed:"
@@ -77,18 +93,19 @@ case "${cmd}" in
         chmod +x "${EXEC_SRC}"
         ensure_icon
         mkdir -p "${BIN_DIR}"
-        rm -f "${AUTOSTART_DIR}/${LEGACY_APP_ID}.desktop"
+        cleanup_legacy autostart
         ln -sf "${EXEC_SRC}" "${EXEC_LINK}"
         write_desktop_file "${AUTOSTART_DIR}/${APP_ID}.desktop" 1
         echo "Autostart enabled: ${AUTOSTART_DIR}/${APP_ID}.desktop"
         ;;
     no-autostart)
-        rm -f "${AUTOSTART_DIR}/${APP_ID}.desktop" "${AUTOSTART_DIR}/${LEGACY_APP_ID}.desktop"
+        rm -f "${AUTOSTART_DIR}/${APP_ID}.desktop"
+        cleanup_legacy no-autostart
         echo "Autostart disabled."
         ;;
     uninstall)
         rm -f "${EXEC_LINK}" "${APPS_DIR}/${APP_ID}.desktop" "${AUTOSTART_DIR}/${APP_ID}.desktop"
-        rm -f "${BIN_DIR}/${LEGACY_APP_ID}" "${APPS_DIR}/${LEGACY_APP_ID}.desktop" "${AUTOSTART_DIR}/${LEGACY_APP_ID}.desktop"
+        cleanup_legacy uninstall
         echo "Launcher, symlink, and autostart entry removed."
         ;;
     -h|--help)

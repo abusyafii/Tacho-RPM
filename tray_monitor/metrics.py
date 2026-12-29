@@ -7,10 +7,18 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass, field
+from functools import lru_cache
 import glob
 import os
+import pwd
+import signal
 import time
 from typing import Deque, Dict, List, Optional, Tuple
+
+try:
+    PAGE_SIZE = os.sysconf("SC_PAGE_SIZE")
+except (AttributeError, ValueError, OSError):
+    PAGE_SIZE = 4096
 
 
 # Filesystem types to exclude from real storage listings
@@ -182,8 +190,59 @@ class NetworkMetrics:
 
 
 @dataclass(frozen=True)
+class ProcessSample:
+    """Raw process counters parsed from /proc/<pid>/stat."""
+
+    pid: int
+    name: str
+    state: str
+    utime: int
+    stime: int
+    rss_bytes: int
+    num_threads: int
+
+    @property
+    def total_ticks(self) -> int:
+        return self.utime + self.stime
+
+
+@dataclass(frozen=True)
+class ProcessInfo:
+    """Point-in-time resource usage of a single Linux process."""
+
+    pid: int
+    name: str
+    user: str
+    state: str
+    cpu_percent: float
+    memory_bytes: int
+    memory_percent: float
+    num_threads: int
+    cmdline: str
+
+
+@dataclass(frozen=True)
+class ProcessSummary:
+    """Summary and list of active system processes."""
+
+    total_count: int = 0
+    running_count: int = 0
+    sleeping_count: int = 0
+    zombie_count: int = 0
+    processes: Tuple[ProcessInfo, ...] = ()
+
+    def top_cpu(self, limit: int = 5) -> Tuple[ProcessInfo, ...]:
+        ordered = sorted(self.processes, key=lambda p: (p.cpu_percent, p.memory_bytes), reverse=True)
+        return tuple(ordered[: max(0, limit)])
+
+    def top_memory(self, limit: int = 5) -> Tuple[ProcessInfo, ...]:
+        ordered = sorted(self.processes, key=lambda p: (p.memory_bytes, p.cpu_percent), reverse=True)
+        return tuple(ordered[: max(0, limit)])
+
+
+@dataclass(frozen=True)
 class ResourceSnapshot:
-    """Complete point-in-time snapshot of CPU, RAM, Storage, and Network."""
+    """Complete point-in-time snapshot of CPU, RAM, Storage, Network, and Processes."""
 
     timestamp: float
     cpu: CpuMetrics
@@ -191,6 +250,7 @@ class ResourceSnapshot:
     disks: Tuple[DiskMetrics, ...]
     primary_disk: Optional[DiskMetrics]
     network: NetworkMetrics = field(default_factory=NetworkMetrics)
+    processes: ProcessSummary = field(default_factory=ProcessSummary)
 
 
 def format_bytes(num_bytes: int, short: bool = False) -> str:
@@ -395,15 +455,26 @@ def _unescape_mount_path(path: str) -> str:
     )
 
 
+def _extract_subvol_key(fstype: str, options: str) -> str:
+    """Return a subvolume identifier for Btrfs/ZFS mounts so distinct subvolumes aren't collapsed."""
+    if fstype not in ("btrfs", "zfs") or not options:
+        return ""
+    for opt in options.split(","):
+        if opt.startswith("subvol=") or opt.startswith("subvolid="):
+            return opt
+    return ""
+
+
 def parse_proc_mounts(content: str) -> List[Tuple[str, str, str]]:
     """Return deduplicated list of (device, mountpoint, fstype) for real storage filesystems."""
-    candidates: List[Tuple[str, str, str]] = []
+    candidates: List[Tuple[str, str, str, str]] = []
 
     for line in content.splitlines():
         parts = line.split()
         if len(parts) < 3:
             continue
         device, raw_mount, fstype = parts[0], parts[1], parts[2]
+        options = parts[3] if len(parts) >= 4 else ""
         mountpoint = _unescape_mount_path(raw_mount)
 
         if fstype in IGNORED_FS_TYPES:
@@ -417,29 +488,89 @@ def parse_proc_mounts(content: str) -> List[Tuple[str, str, str]]:
             continue
         if device.startswith("/dev/loop"):
             continue
-        candidates.append((device, mountpoint, fstype))
+        subvol_key = _extract_subvol_key(fstype, options)
+        candidates.append((device, mountpoint, fstype, subvol_key))
 
-    # Deduplicate by device: keep shortest/most canonical mountpoint (e.g. "/" over bind mounts)
-    by_device: Dict[str, Tuple[str, str, str]] = {}
-    for device, mountpoint, fstype in candidates:
-        existing = by_device.get(device)
+    # Deduplicate by (device, subvol_key): keeps distinct Btrfs/ZFS subvolumes while collapsing bind mounts
+    by_key: Dict[Tuple[str, str], Tuple[str, str, str]] = {}
+    for device, mountpoint, fstype, subvol_key in candidates:
+        dedup_key = (device, subvol_key)
+        existing = by_key.get(dedup_key)
         if existing is None:
-            by_device[device] = (device, mountpoint, fstype)
+            by_key[dedup_key] = (device, mountpoint, fstype)
         else:
             # Prefer "/" explicitly, otherwise shortest path depth then shortest string
             old_mount = existing[1]
             if mountpoint == "/":
-                by_device[device] = (device, mountpoint, fstype)
+                by_key[dedup_key] = (device, mountpoint, fstype)
             elif old_mount != "/" and (
                 mountpoint.count("/") < old_mount.count("/")
                 or (mountpoint.count("/") == old_mount.count("/") and len(mountpoint) < len(old_mount))
             ):
-                by_device[device] = (device, mountpoint, fstype)
+                by_key[dedup_key] = (device, mountpoint, fstype)
 
-    result = list(by_device.values())
+    result = list(by_key.values())
     # Sort so "/" comes first, then "/home", then alphabetical
     result.sort(key=lambda item: (0 if item[1] == "/" else 1 if item[1] == "/home" else 2, item[1]))
     return result
+
+
+@lru_cache(maxsize=256)
+def _uid_to_username(uid: int) -> str:
+    try:
+        return pwd.getpwuid(uid).pw_name
+    except KeyError:
+        return str(uid)
+
+
+def parse_proc_pid_stat(content: str, page_size: int = PAGE_SIZE) -> Optional[ProcessSample]:
+    """Parse a single /proc/<pid>/stat line safely even if comm contains spaces or parentheses."""
+    first_paren = content.find("(")
+    last_paren = content.rfind(")")
+    if first_paren <= 0 or last_paren <= first_paren:
+        return None
+    try:
+        pid = int(content[:first_paren].strip())
+    except ValueError:
+        return None
+    name = content[first_paren + 1 : last_paren]
+    rest = content[last_paren + 2 :].split()
+    if len(rest) < 22:
+        return None
+    try:
+        state = rest[0]
+        utime = int(rest[11])
+        stime = int(rest[12])
+        num_threads = max(1, int(rest[17]))
+        rss_pages = max(0, int(rest[21]))
+    except ValueError:
+        return None
+    return ProcessSample(
+        pid=pid,
+        name=name,
+        state=state,
+        utime=utime,
+        stime=stime,
+        rss_bytes=rss_pages * page_size,
+        num_threads=num_threads,
+    )
+
+
+def send_process_signal(pid: int, sig: int = signal.SIGTERM) -> Tuple[bool, str]:
+    """Safely send a POSIX signal (SIGTERM/SIGKILL) to a process, protecting PID <= 1 and self."""
+    if pid <= 1:
+        return False, f"Refusing to signal protected system PID {pid}."
+    if pid == os.getpid():
+        return False, "Refusing to signal Tacho-RPM itself."
+    try:
+        os.kill(pid, sig)
+        return True, f"Sent signal {sig} to PID {pid}."
+    except ProcessLookupError:
+        return False, f"Process {pid} no longer exists."
+    except PermissionError:
+        return False, f"Permission denied signaling PID {pid} (owned by another user)."
+    except OSError as exc:
+        return False, f"Failed to signal PID {pid}: {exc}"
 
 
 def read_cpu_temperature() -> Optional[float]:
@@ -515,7 +646,7 @@ class MetricsHistory:
 
 
 class SystemMetricsCollector:
-    """Stateful collector for CPU, RAM, Storage, and Network usage with rolling history."""
+    """Stateful collector for CPU, RAM, Storage, Network, and Processes with rolling history."""
 
     def __init__(
         self,
@@ -528,10 +659,13 @@ class SystemMetricsCollector:
         self.history = MetricsHistory(maxlen=history_size)
         self._prev_cpu_total: Optional[CpuSample] = None
         self._prev_cpu_cores: Dict[str, CpuSample] = {}
+        self._last_cpu_delta_total: int = 0
         self._prev_net: Dict[str, NetSample] = {}
         self._prev_net_time: Optional[float] = None
+        self._prev_proc_ticks: Dict[int, int] = {}
         self._prime_cpu()
         self._prime_network()
+        self._prime_processes()
 
     def _prime_cpu(self) -> None:
         """Read initial /proc/stat sample so the first delta measurement is accurate."""
@@ -552,14 +686,36 @@ class SystemMetricsCollector:
         except OSError:
             pass
 
+    def _prime_processes(self) -> None:
+        """Read initial /proc/<pid>/stat ticks so the first per-process CPU% delta is accurate."""
+        ticks: Dict[int, int] = {}
+        try:
+            with os.scandir("/proc") as entries:
+                for entry in entries:
+                    if not entry.name.isdigit():
+                        continue
+                    try:
+                        with open(os.path.join(entry.path, "stat"), "r", encoding="utf-8", errors="replace") as f:
+                            sample = parse_proc_pid_stat(f.read())
+                        if sample is not None:
+                            ticks[sample.pid] = sample.total_ticks
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+        self._prev_proc_ticks = ticks
+
     def _collect_cpu(self) -> CpuMetrics:
         total_pct = 0.0
         per_core_list: List[float] = []
+        self._last_cpu_delta_total = 0
 
         try:
             with open("/proc/stat", "r", encoding="utf-8") as f:
                 total, cores = parse_proc_stat(f.read())
             if total is not None:
+                if self._prev_cpu_total is not None:
+                    self._last_cpu_delta_total = max(0, total.total - self._prev_cpu_total.total)
                 total_pct = compute_cpu_percent(self._prev_cpu_total, total)
                 self._prev_cpu_total = total
             sorted_core_names = sorted(cores.keys(), key=lambda name: int(name[3:]))
@@ -700,11 +856,14 @@ class SystemMetricsCollector:
         self._prev_net = curr_samples
         self._prev_net_time = now
 
+        # Compute physical-ness once per interface per tick
+        physical_map = {iface.name: _is_physical_interface(iface.name) for iface in interfaces}
+
         # Sort active UP interfaces first, then physical before virtual, then by name
         interfaces.sort(
             key=lambda iface: (
                 0 if iface.is_up else 1,
-                0 if _is_physical_interface(iface.name) else 1,
+                0 if physical_map.get(iface.name, False) else 1,
                 iface.name,
             )
         )
@@ -728,7 +887,7 @@ class SystemMetricsCollector:
             )
 
         # Auto mode: sum physical interfaces (or all non-loopback if no physical NIC exists)
-        physical = [i for i in interfaces if _is_physical_interface(i.name)]
+        physical = [i for i in interfaces if physical_map.get(i.name, False)]
         pool = physical if physical else interfaces
 
         rx_sum = sum(i.rx_bytes_per_sec for i in pool)
@@ -753,12 +912,95 @@ class SystemMetricsCollector:
             interfaces=tuple(interfaces),
         )
 
-    def collect(self, record_history: bool = True) -> ResourceSnapshot:
-        """Collect a fresh snapshot of CPU, RAM, Storage, and Network."""
+    def _collect_processes(self, mem_total_bytes: int) -> ProcessSummary:
+        """Scan /proc/<pid> to compute per-process CPU% (0..100% total system) and RSS RAM."""
+        new_ticks: Dict[int, int] = {}
+        proc_list: List[ProcessInfo] = []
+        running = 0
+        sleeping = 0
+        zombie = 0
+        delta_cpu = self._last_cpu_delta_total
+
+        try:
+            with os.scandir("/proc") as entries:
+                for entry in entries:
+                    if not entry.name.isdigit():
+                        continue
+                    proc_dir = entry.path
+                    try:
+                        st = entry.stat()
+                        with open(os.path.join(proc_dir, "stat"), "r", encoding="utf-8", errors="replace") as f:
+                            sample = parse_proc_pid_stat(f.read())
+                    except OSError:
+                        continue
+                    if sample is None:
+                        continue
+
+                    new_ticks[sample.pid] = sample.total_ticks
+                    prev_ticks = self._prev_proc_ticks.get(sample.pid)
+                    if prev_ticks is not None and delta_cpu > 0:
+                        delta_proc = max(0, sample.total_ticks - prev_ticks)
+                        cpu_pct = max(0.0, min(100.0, (delta_proc / delta_cpu) * 100.0))
+                    else:
+                        cpu_pct = 0.0
+
+                    mem_pct = (
+                        max(0.0, min(100.0, (sample.rss_bytes / mem_total_bytes) * 100.0))
+                        if mem_total_bytes > 0
+                        else 0.0
+                    )
+
+                    if sample.state == "R":
+                        running += 1
+                    elif sample.state == "Z":
+                        zombie += 1
+                    elif sample.state in ("S", "D", "I"):
+                        sleeping += 1
+
+                    cmdline = ""
+                    try:
+                        with open(os.path.join(proc_dir, "cmdline"), "rb") as cf:
+                            raw_cmd = cf.read(2048)
+                        if raw_cmd:
+                            cmdline = raw_cmd.replace(b"\x00", b" ").decode("utf-8", errors="replace").strip()
+                    except OSError:
+                        pass
+                    if not cmdline:
+                        cmdline = f"[{sample.name}]"
+
+                    proc_list.append(
+                        ProcessInfo(
+                            pid=sample.pid,
+                            name=sample.name,
+                            user=_uid_to_username(st.st_uid),
+                            state=sample.state,
+                            cpu_percent=cpu_pct,
+                            memory_bytes=sample.rss_bytes,
+                            memory_percent=mem_pct,
+                            num_threads=sample.num_threads,
+                            cmdline=cmdline,
+                        )
+                    )
+        except OSError:
+            pass
+
+        self._prev_proc_ticks = new_ticks
+        proc_list.sort(key=lambda p: (p.cpu_percent, p.memory_bytes), reverse=True)
+        return ProcessSummary(
+            total_count=len(proc_list),
+            running_count=running,
+            sleeping_count=sleeping,
+            zombie_count=zombie,
+            processes=tuple(proc_list),
+        )
+
+    def collect(self, record_history: bool = True, include_processes: bool = True) -> ResourceSnapshot:
+        """Collect a fresh snapshot of CPU, RAM, Storage, Network, and Processes."""
         cpu = self._collect_cpu()
         memory = self._collect_memory()
         disks, primary_disk = self._collect_disks()
         network = self._collect_network()
+        processes = self._collect_processes(memory.total_bytes) if include_processes else ProcessSummary()
         snapshot = ResourceSnapshot(
             timestamp=time.time(),
             cpu=cpu,
@@ -766,6 +1008,7 @@ class SystemMetricsCollector:
             disks=disks,
             primary_disk=primary_disk,
             network=network,
+            processes=processes,
         )
         if record_history:
             self.history.append(snapshot)

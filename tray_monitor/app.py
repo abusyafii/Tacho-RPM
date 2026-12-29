@@ -1,10 +1,9 @@
-"""Main application controller for Tacho RM."""
+"""Main application controller for Tacho-RPM (Resources & Processes Monitor)."""
 
 from __future__ import annotations
 
 import argparse
 import logging
-import os
 from pathlib import Path
 import signal
 import sys
@@ -17,7 +16,8 @@ gi.require_version("GLib", "2.0")
 gi.require_version("Gio", "2.0")
 from gi.repository import Gio, GLib  # noqa: E402
 
-from . import __app_id__, __app_name__, __bus_name__, __version__
+from . import __app_id__, __app_name__, __app_subtitle__, __bus_name__, __version__
+from .alerts import ThresholdAlertManager, send_dbus_notification
 from .config import (
     VALID_INTERVALS,
     VALID_LABEL_FORMATS,
@@ -33,6 +33,7 @@ from .icon_renderer import (
     render_icon_pixmaps,
     render_menu_gauge_png,
     render_menu_net_png,
+    render_menu_proc_png,
     save_static_app_icon,
 )
 from .metrics import (
@@ -51,9 +52,13 @@ ID_CPU = 2
 ID_RAM = 3
 ID_SWAP = 4
 ID_NET = 5
+ID_PROC = 6
 ID_DISK_BASE = 100       # 100..199 for mounted disk rows
 ID_SEP_ACTIONS = 200
 ID_OPEN_WINDOW = 201
+ID_OPEN_PROCESSES = 202
+ID_TOP_PROC_MENU = 203
+ID_TOP_PROC_BASE = 204   # 204..208 for top 5 live process slots
 ID_FORMAT_MENU = 210
 ID_FORMAT_COMPACT = 211
 ID_FORMAT_DETAILED = 212
@@ -68,15 +73,23 @@ ID_NET_MENU = 270
 ID_NET_AUTO = 271
 ID_NET_BASE = 272        # 272..299 for selectable network interfaces
 ID_AUTOSTART = 300
+ID_ALERTS = 301
 ID_SEP_QUIT = 310
 ID_REFRESH = 311
 ID_QUIT = 312
 
-LABEL_GUIDES = {
-    "compact": "CPU 100%  RAM 100%  DSK 100%  ↓999K ↑999K",
-    "detailed": "CPU 100% | RAM 16.0G/16.0G | DSK 999G/999G | ↓999K/s ↑999K/s",
-    "icon-only": "",
-}
+TOP_PROC_SLOTS = 5
+
+
+def label_guide_for(mode: str, show_net: bool = True) -> str:
+    """Return a width-reservation guide string matching the active label mode & network toggle."""
+    if mode == "icon-only":
+        return ""
+    if mode == "detailed":
+        base = "CPU 100% | RAM 16.0G/16.0G | DSK 999G/999G"
+        return f"{base} | ↓999K/s ↑999K/s" if show_net else base
+    base = "CPU 100%  RAM 100%  DSK 100%"
+    return f"{base}  ↓999K ↑999K" if show_net else base
 
 
 def project_root() -> Path:
@@ -87,42 +100,53 @@ def default_exec_path() -> str:
     local_bin = Path.home() / ".local" / "bin" / __app_id__
     if local_bin.exists():
         return str(local_bin)
+    sys_bin = Path("/usr/bin") / __app_id__
+    if sys_bin.exists():
+        return str(sys_bin)
     return str(project_root() / __app_id__)
 
 
 def default_icon_path() -> str:
     assets_icon = project_root() / "assets" / f"{__app_id__}.png"
-    if not assets_icon.exists():
-        try:
-            assets_icon.parent.mkdir(parents=True, exist_ok=True)
-            save_static_app_icon(str(assets_icon), size=128)
-        except OSError:
-            pass
+    if assets_icon.exists():
+        return str(assets_icon)
+    sys_icon = Path("/usr/share/icons/hicolor/256x256/apps") / f"{__app_id__}.png"
+    if sys_icon.exists():
+        return str(sys_icon)
+    try:
+        assets_icon.parent.mkdir(parents=True, exist_ok=True)
+        save_static_app_icon(str(assets_icon), size=256)
+    except OSError:
+        pass
     return str(assets_icon)
 
 
 class TrayResourceMonitorApp:
-    """Coordinates metrics polling, tray icon/label updates, DBusMenu, and GTK detail window."""
+    """Coordinates metrics polling, tray icon/label updates, DBusMenu, alerts, and GTK window."""
 
     def __init__(
         self,
         config: AppConfig,
         bus_name: str = __bus_name__,
         open_window_on_start: bool = False,
+        initial_window_tab: str = "resources",
         config_base_dir: Optional[str] = None,
     ) -> None:
         self._config = config.sanitize()
         self._bus_name = bus_name
         self._open_window_on_start = open_window_on_start
+        self._initial_window_tab = initial_window_tab
         self._config_base_dir = config_base_dir
 
         self._collector = SystemMetricsCollector(
             primary_mount=self._config.primary_mount,
             primary_net_interface=self._config.primary_net_interface,
         )
+        self._alert_manager = ThresholdAlertManager()
         self._last_snapshot: Optional[ResourceSnapshot] = None
+        self._menu_initialized: bool = False
         self._disk_signature: Tuple[str, ...] = ()
-        self._net_signature: Tuple[str, ...] = ()
+        self._net_signature: Tuple[Tuple[str, bool], ...] = ()
         self._has_swap: bool = False
         self._disk_item_ids: Dict[str, int] = {}
         self._mount_choice_ids: Dict[str, int] = {}
@@ -169,7 +193,7 @@ class TrayResourceMonitorApp:
 
         self._loop.run()
         self._cleanup()
-        return 0 if not self._already_running else 0
+        return 0
 
     def _on_unix_signal(self) -> bool:
         self.quit()
@@ -194,7 +218,7 @@ class TrayResourceMonitorApp:
         self.refresh_now()
         self._sni.start_watching_watcher()
 
-        # Brief 150ms follow-up sample so CPU delta settles immediately after startup
+        # Brief 150ms follow-up sample so CPU & process deltas settle immediately after startup
         GLib.timeout_add(150, self._first_tick)
         self._schedule_timer()
 
@@ -213,7 +237,7 @@ class TrayResourceMonitorApp:
         return False
 
     def _open_window_once(self) -> bool:
-        self.open_detail_window()
+        self.open_detail_window(tab=self._initial_window_tab)
         return False
 
     def _schedule_timer(self) -> None:
@@ -232,7 +256,10 @@ class TrayResourceMonitorApp:
         # Refresh autostart checkbox state if user changed it externally
         if self._menu is not None:
             enabled = 1 if is_autostart_enabled(self._config_base_dir) else 0
-            self._menu.update_toggle_states({ID_AUTOSTART: enabled})
+            self._menu.update_toggle_states({
+                ID_AUTOSTART: enabled,
+                ID_ALERTS: 1 if self._config.alerts_enabled else 0,
+            })
 
     def _build_menu_items(self, snapshot: ResourceSnapshot) -> List[MenuItem]:
         self._disk_item_ids.clear()
@@ -245,14 +272,14 @@ class TrayResourceMonitorApp:
                 label=self._format_cpu_menu(snapshot),
                 enabled=True,
                 icon_data=render_menu_gauge_png(snapshot.cpu.percent),
-                on_click=self.open_detail_window,
+                on_click=lambda: self.open_detail_window(tab="resources"),
             ),
             MenuItem(
                 item_id=ID_RAM,
                 label=self._format_ram_menu(snapshot),
                 enabled=True,
                 icon_data=render_menu_gauge_png(snapshot.memory.percent),
-                on_click=self.open_detail_window,
+                on_click=lambda: self.open_detail_window(tab="resources"),
             ),
         ]
 
@@ -263,7 +290,7 @@ class TrayResourceMonitorApp:
                     label=self._format_swap_menu(snapshot),
                     enabled=True,
                     icon_data=render_menu_gauge_png(snapshot.memory.swap_percent, accent="swap"),
-                    on_click=self.open_detail_window,
+                    on_click=lambda: self.open_detail_window(tab="resources"),
                 )
             )
 
@@ -278,7 +305,7 @@ class TrayResourceMonitorApp:
                         label=self._format_disk_menu(disk, snapshot.primary_disk, multi_disk=multi_disk),
                         enabled=True,
                         icon_data=render_menu_gauge_png(disk.percent),
-                        on_click=self.open_detail_window,
+                        on_click=lambda: self.open_detail_window(tab="resources"),
                     )
                 )
         else:
@@ -294,7 +321,20 @@ class TrayResourceMonitorApp:
                     snapshot.network.rx_bytes_per_sec,
                     snapshot.network.tx_bytes_per_sec,
                 ),
-                on_click=self.open_detail_window,
+                on_click=lambda: self.open_detail_window(tab="resources"),
+            )
+        )
+
+        # Live processes summary row (clicking opens Process Monitor tab)
+        top_cpu = snapshot.processes.top_cpu(1)
+        top_cpu_pct = top_cpu[0].cpu_percent if top_cpu else 0.0
+        items.append(
+            MenuItem(
+                item_id=ID_PROC,
+                label=self._format_proc_menu(snapshot),
+                enabled=True,
+                icon_data=render_menu_proc_png(top_cpu_pct),
+                on_click=self.open_process_monitor,
             )
         )
 
@@ -305,7 +345,33 @@ class TrayResourceMonitorApp:
                 item_id=ID_OPEN_WINDOW,
                 label="Detail Monitor",
                 icon_name="utilities-system-monitor-symbolic",
-                on_click=self.open_detail_window,
+                on_click=lambda: self.open_detail_window(tab="resources"),
+            )
+        )
+
+        # Top Processes submenu (fixed slots updated smoothly in-place)
+        top_proc_labels = self._format_top_proc_slots(snapshot)
+        top_proc_children = [
+            MenuItem(
+                item_id=ID_TOP_PROC_BASE + idx,
+                label=top_proc_labels[idx],
+                on_click=self.open_process_monitor,
+            )
+            for idx in range(TOP_PROC_SLOTS)
+        ]
+        top_proc_children.append(
+            MenuItem(
+                item_id=ID_OPEN_PROCESSES,
+                label="Open Process Monitor...",
+                icon_name="system-run-symbolic",
+                on_click=self.open_process_monitor,
+            )
+        )
+        items.append(
+            MenuItem(
+                item_id=ID_TOP_PROC_MENU,
+                label="Processes",
+                children=top_proc_children,
             )
         )
 
@@ -427,7 +493,16 @@ class TrayResourceMonitorApp:
                 )
             )
 
-        # Autostart checkbox
+        # Alerts & Autostart checkboxes
+        items.append(
+            MenuItem(
+                item_id=ID_ALERTS,
+                label="Alerts",
+                toggle_type="checkmark",
+                toggle_state=1 if self._config.alerts_enabled else 0,
+                on_click=self.toggle_alerts,
+            )
+        )
         items.append(
             MenuItem(
                 item_id=ID_AUTOSTART,
@@ -499,6 +574,32 @@ class TrayResourceMonitorApp:
         return f"NET ↓{rx} ↑{tx}"
 
     @staticmethod
+    def _format_proc_menu(snapshot: ResourceSnapshot) -> str:
+        ps = snapshot.processes
+        top = ps.top_cpu(1)
+        if top:
+            name = top[0].name
+            if len(name) > 10:
+                name = name[:9] + "…"
+            return f"PRC {ps.total_count}  {name} {top[0].cpu_percent:.0f}%"
+        return f"PRC {ps.total_count} active"
+
+    @staticmethod
+    def _format_top_proc_slots(snapshot: ResourceSnapshot) -> List[str]:
+        top = snapshot.processes.top_cpu(TOP_PROC_SLOTS)
+        labels: List[str] = []
+        for idx in range(TOP_PROC_SLOTS):
+            if idx < len(top):
+                p = top[idx]
+                name = p.name if len(p.name) <= 14 else (p.name[:13] + "…")
+                labels.append(
+                    f"{name:<14} {p.cpu_percent:4.1f}%  {format_bytes(p.memory_bytes, short=True)}"
+                )
+            else:
+                labels.append("—")
+        return labels
+
+    @staticmethod
     def _format_tooltip_body(snapshot: ResourceSnapshot) -> str:
         lines = [
             f"CPU: {snapshot.cpu.percent:.1f}% (Load {snapshot.cpu.load_avg[0]:.2f})",
@@ -514,10 +615,14 @@ class TrayResourceMonitorApp:
         lines.append(
             f"Network{iface_tag}: ↓{format_rate(net.rx_bytes_per_sec)}  ↑{format_rate(net.tx_bytes_per_sec)}"
         )
+        ps = snapshot.processes
+        top = ps.top_cpu(1)
+        top_tag = f" | Top: {top[0].name} ({top[0].cpu_percent:.1f}%)" if top else ""
+        lines.append(f"Processes: {ps.total_count} ({ps.running_count} running){top_tag}")
         return "\n".join(lines)
 
     def refresh_now(self) -> None:
-        """Collect fresh metrics and push updates to SNI tray, DBusMenu, and detail window."""
+        """Collect fresh metrics and push updates to SNI tray, DBusMenu, alerts, and detail window."""
         snapshot = self._collector.collect(record_history=True)
         self._last_snapshot = snapshot
 
@@ -527,30 +632,43 @@ class TrayResourceMonitorApp:
             mode=self._config.label_format,
             show_net=self._config.show_net_in_tray,
         )
-        guide = LABEL_GUIDES.get(self._config.label_format, LABEL_GUIDES["compact"])
-        pixmaps = render_icon_pixmaps(snapshot.cpu.percent, snapshot.memory.percent, disk_pct)
+        guide = label_guide_for(self._config.label_format, show_net=self._config.show_net_in_tray)
+        pixmaps = render_icon_pixmaps(
+            snapshot.cpu.percent,
+            snapshot.memory.percent,
+            disk_pct,
+            cpu_crit=float(self._config.cpu_alert_threshold),
+            ram_crit=float(self._config.ram_alert_threshold),
+            disk_crit=float(self._config.disk_alert_threshold),
+        )
         tooltip = self._format_tooltip_body(snapshot)
 
         if self._menu is not None:
             new_sig = tuple(d.mountpoint for d in snapshot.disks)
-            new_net_sig = tuple(i.name for i in snapshot.network.interfaces)
+            new_net_sig = tuple((i.name, i.is_up) for i in snapshot.network.interfaces)
             has_swap = snapshot.memory.swap_total_bytes > 0
             if (
-                new_sig != self._disk_signature
+                not self._menu_initialized
+                or new_sig != self._disk_signature
                 or new_net_sig != self._net_signature
                 or has_swap != self._has_swap
-                or not self._disk_item_ids
             ):
+                self._menu_initialized = True
                 self._disk_signature = new_sig
                 self._net_signature = new_net_sig
                 self._has_swap = has_swap
                 self._menu.set_items(self._build_menu_items(snapshot), emit_layout=True)
             else:
+                top_cpu = snapshot.processes.top_cpu(1)
+                top_cpu_pct = top_cpu[0].cpu_percent if top_cpu else 0.0
                 label_updates = {
                     ID_CPU: self._format_cpu_menu(snapshot),
                     ID_RAM: self._format_ram_menu(snapshot),
                     ID_NET: self._format_net_menu(snapshot),
+                    ID_PROC: self._format_proc_menu(snapshot),
                 }
+                for idx, slot_label in enumerate(self._format_top_proc_slots(snapshot)):
+                    label_updates[ID_TOP_PROC_BASE + idx] = slot_label
                 icon_updates = {
                     ID_CPU: render_menu_gauge_png(snapshot.cpu.percent),
                     ID_RAM: render_menu_gauge_png(snapshot.memory.percent),
@@ -558,6 +676,7 @@ class TrayResourceMonitorApp:
                         snapshot.network.rx_bytes_per_sec,
                         snapshot.network.tx_bytes_per_sec,
                     ),
+                    ID_PROC: render_menu_proc_png(top_cpu_pct),
                 }
                 if has_swap:
                     label_updates[ID_SWAP] = self._format_swap_menu(snapshot)
@@ -586,6 +705,14 @@ class TrayResourceMonitorApp:
                 accessible_desc=label or tooltip.replace("\n", ", "),
             )
 
+        # Evaluate and dispatch desktop threshold alerts
+        if self._conn is not None:
+            alerts = self._alert_manager.evaluate(snapshot, self._config)
+            if alerts:
+                icon = default_icon_path()
+                for event in alerts:
+                    send_dbus_notification(self._conn, event, icon_path=icon)
+
         if self._detail_window is not None and self._detail_window.get_visible():
             self._detail_window.update(snapshot, self._collector.history)
 
@@ -610,6 +737,16 @@ class TrayResourceMonitorApp:
                 ID_FORMAT_SHOW_NET: 1 if self._config.show_net_in_tray else 0,
             })
         self.refresh_now()
+
+    def toggle_alerts(self) -> None:
+        self._config.alerts_enabled = not self._config.alerts_enabled
+        save_config(self._config, self._config_base_dir)
+        if not self._config.alerts_enabled:
+            self._alert_manager.reset()
+        if self._menu is not None:
+            self._menu.update_toggle_states({
+                ID_ALERTS: 1 if self._config.alerts_enabled else 0,
+            })
 
     def set_primary_net_interface(self, iface_name: str) -> None:
         self._config.primary_net_interface = iface_name
@@ -657,7 +794,11 @@ class TrayResourceMonitorApp:
         if ok and self._menu is not None:
             self._menu.update_toggle_states({ID_AUTOSTART: 1 if new_state else 0})
 
-    def open_detail_window(self) -> None:
+    def open_process_monitor(self) -> None:
+        """Open the GTK3 dashboard directly on the Processes tab."""
+        self.open_detail_window(tab="processes")
+
+    def open_detail_window(self, tab: str = "resources") -> None:
         """Lazily initialize GTK3 and present the live detail window."""
         try:
             if not self._gtk_ready:
@@ -680,7 +821,7 @@ class TrayResourceMonitorApp:
 
             if self._last_snapshot is not None:
                 self._detail_window.update(self._last_snapshot, self._collector.history)
-            self._detail_window.present_window()
+            self._detail_window.present_window(tab=tab)
         except Exception as exc:
             LOG.warning("Failed to open GTK3 detailed monitor window: %s", exc)
 
@@ -712,8 +853,9 @@ def print_snapshot_cli(
     primary_net_interface: str = "auto",
     label_format: str = "compact",
     show_net: bool = True,
+    top_n: int = 5,
 ) -> int:
-    """Print a one-shot CPU, RAM, Storage, and Network summary to stdout."""
+    """Print a one-shot CPU, RAM, Storage, Network, and Process summary to stdout."""
     collector = SystemMetricsCollector(
         primary_mount=primary_mount,
         primary_net_interface=primary_net_interface,
@@ -721,7 +863,7 @@ def print_snapshot_cli(
     time.sleep(0.15)
     snap = collector.collect(record_history=False)
 
-    print(f"=== {__app_name__} v{__version__} ===")
+    print(f"=== {__app_name__} v{__version__} ({__app_subtitle__}) ===")
     print(f"Tray Label : {format_tray_label(snap, mode=label_format, show_net=show_net) or '(icon-only)'}")
     temp = f" | Temp: {snap.cpu.temperature_c:.0f}°C" if snap.cpu.temperature_c is not None else ""
     l1, l5, l15 = snap.cpu.load_avg
@@ -768,13 +910,32 @@ def print_snapshot_cli(
             f"↑{format_rate(iface.tx_bytes_per_sec):<11} "
             f"(Total ↓{format_bytes(iface.rx_total_bytes)} ↑{format_bytes(iface.tx_total_bytes)})"
         )
+
+    ps = snap.processes
+    print(
+        f"Processes  : {ps.total_count} total | {ps.running_count} running | "
+        f"{ps.sleeping_count} sleeping | {ps.zombie_count} zombie"
+    )
+    if top_n > 0 and ps.processes:
+        print(f"  Top {top_n} CPU:")
+        for p in ps.top_cpu(top_n):
+            print(
+                f"    PID {p.pid:<7} {p.name:<18} {p.user:<10} "
+                f"CPU {p.cpu_percent:5.1f}%  RAM {format_bytes(p.memory_bytes, short=True):>6} ({p.memory_percent:4.1f}%)"
+            )
+        print(f"  Top {top_n} RAM:")
+        for p in ps.top_memory(top_n):
+            print(
+                f"    PID {p.pid:<7} {p.name:<18} {p.user:<10} "
+                f"RAM {format_bytes(p.memory_bytes, short=True):>6} ({p.memory_percent:4.1f}%)  CPU {p.cpu_percent:5.1f}%"
+            )
     return 0
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog=__app_id__,
-        description="Display real-time CPU, RAM, Storage, and Network usage in the Linux system tray.",
+        description=f"{__app_name__} ({__app_subtitle__}) — real-time CPU, RAM, Storage, Network, and Process monitor.",
     )
     parser.add_argument(
         "--interval",
@@ -806,14 +967,30 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Hide live network speed from the top tray bar label.",
     )
     parser.add_argument(
+        "--no-alerts",
+        action="store_true",
+        help="Disable desktop threshold alerts for this session.",
+    )
+    parser.add_argument(
         "--window",
         action="store_true",
-        help="Open the GTK3 detailed monitor window immediately on startup.",
+        help="Open the GTK3 Resources & Processes dashboard on startup.",
+    )
+    parser.add_argument(
+        "--processes",
+        action="store_true",
+        help="Open the GTK3 dashboard directly on the Processes tab on startup.",
     )
     parser.add_argument(
         "--once",
         action="store_true",
-        help="Print a single CPU/RAM/Storage/Network snapshot to stdout and exit.",
+        help="Print a single CPU/RAM/Storage/Network/Process snapshot to stdout and exit.",
+    )
+    parser.add_argument(
+        "--top",
+        type=int,
+        default=5,
+        help="Number of top processes shown in --once output (default: 5).",
     )
     parser.add_argument(
         "--install-autostart",
@@ -858,6 +1035,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         cfg.primary_net_interface = args.net_iface
     if args.no_net:
         cfg.show_net_in_tray = False
+    if args.no_alerts:
+        cfg.alerts_enabled = False
     cfg.sanitize()
 
     if args.install_autostart:
@@ -876,7 +1055,14 @@ def main(argv: Optional[List[str]] = None) -> int:
             primary_net_interface=cfg.primary_net_interface,
             label_format=cfg.label_format,
             show_net=cfg.show_net_in_tray,
+            top_n=max(0, args.top),
         )
 
-    app = TrayResourceMonitorApp(config=cfg, open_window_on_start=args.window)
+    open_win = bool(args.window or args.processes)
+    initial_tab = "processes" if args.processes else "resources"
+    app = TrayResourceMonitorApp(
+        config=cfg,
+        open_window_on_start=open_win,
+        initial_window_tab=initial_tab,
+    )
     return app.run()

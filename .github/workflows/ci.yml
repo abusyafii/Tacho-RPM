@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-and-package:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux desktop system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            python3 \
+            python3-gi \
+            gir1.2-gtk-3.0 \
+            python3-cairo \
+            python3-pil \
+            dbus-x11 \
+            dpkg
+
+      - name: Syntax & bytecode check
+        run: python3 -m compileall -q tray_monitor tests tacho-rpm
+
+      - name: Run unit & D-Bus integration tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: CLI smoke tests
+        run: |
+          ./tacho-rpm --version
+          ./tacho-rpm --once --top 3
+
+      - name: Build & verify Debian package
+        run: |
+          bash ./packaging/build-deb.sh
+          DEB_FILE=$(ls dist/tacho-rpm_*_all.deb)
+          dpkg-deb --info "$DEB_FILE"
+          dpkg-deb --contents "$DEB_FILE"

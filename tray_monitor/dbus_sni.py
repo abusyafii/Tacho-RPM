@@ -499,6 +499,7 @@ class StatusNotifierItemServer:
         self._tooltip_body = ""
         self._accessible_desc = title
         self._icon_pixmaps: List[Tuple[int, int, bytes]] = []
+        self._has_initial_update = False
         self._menu_server = menu_server
         self._on_activate = on_activate
         self._on_secondary_activate = on_secondary_activate
@@ -569,16 +570,24 @@ class StatusNotifierItemServer:
         tooltip_body: str,
         accessible_desc: Optional[str] = None,
     ) -> None:
-        """Update tray label, dynamic icon pixmaps, and tooltip, emitting SNI signals."""
-        label_changed = (label != self._label) or (
-            label_guide is not None and label_guide != self._label_guide
+        """Update tray label, dynamic icon pixmaps, and tooltip, emitting SNI signals only on change."""
+        new_pixmaps = list(icon_pixmaps)
+        first = not self._has_initial_update
+        label_changed = (
+            first
+            or (label != self._label)
+            or (label_guide is not None and label_guide != self._label_guide)
         )
+        icon_changed = first or (new_pixmaps != self._icon_pixmaps)
+        tooltip_changed = first or (tooltip_body != self._tooltip_body)
+
         self._label = label
         if label_guide is not None:
             self._label_guide = label_guide
-        self._icon_pixmaps = list(icon_pixmaps)
+        self._icon_pixmaps = new_pixmaps
         self._tooltip_body = tooltip_body
         self._accessible_desc = accessible_desc or tooltip_body or self._title
+        self._has_initial_update = True
 
         if label_changed:
             self._emit_signal(
@@ -591,8 +600,10 @@ class StatusNotifierItemServer:
                 "IconAccessibleDesc": GLib.Variant("s", self._accessible_desc),
             })
 
-        self._emit_signal("NewIcon", None)
-        self._emit_signal("NewToolTip", None)
+        if icon_changed:
+            self._emit_signal("NewIcon", None)
+        if tooltip_changed:
+            self._emit_signal("NewToolTip", None)
 
     def _emit_signal(self, name: str, params: Optional[GLib.Variant]) -> None:
         try:

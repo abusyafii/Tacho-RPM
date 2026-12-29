@@ -15,3 +15,9 @@ venv/
 *.swo
 .vscode/
 .idea/
+
+# Build & packaging outputs
+dist/
+build/
+*.egg-info/
+*.deb
