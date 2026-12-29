@@ -32,12 +32,14 @@ from .icon_renderer import (
     format_progress_bar,
     render_icon_pixmaps,
     render_menu_gauge_png,
+    render_menu_net_png,
     save_static_app_icon,
 )
 from .metrics import (
     ResourceSnapshot,
     SystemMetricsCollector,
     format_bytes,
+    format_rate,
     format_tray_label,
 )
 
@@ -48,6 +50,7 @@ LOG = logging.getLogger(__name__)
 ID_CPU = 2
 ID_RAM = 3
 ID_SWAP = 4
+ID_NET = 5
 ID_DISK_BASE = 100       # 100..199 for mounted disk rows
 ID_SEP_ACTIONS = 200
 ID_OPEN_WINDOW = 201
@@ -55,18 +58,23 @@ ID_FORMAT_MENU = 210
 ID_FORMAT_COMPACT = 211
 ID_FORMAT_DETAILED = 212
 ID_FORMAT_ICON_ONLY = 213
+ID_FORMAT_SEP_NET = 214
+ID_FORMAT_SHOW_NET = 215
 ID_INTERVAL_MENU = 220
 ID_INTERVAL_BASE = 221   # + index in VALID_INTERVALS
 ID_MOUNT_MENU = 240
-ID_MOUNT_BASE = 241      # 241..299 for selectable primary mounts
+ID_MOUNT_BASE = 241      # 241..269 for selectable primary mounts
+ID_NET_MENU = 270
+ID_NET_AUTO = 271
+ID_NET_BASE = 272        # 272..299 for selectable network interfaces
 ID_AUTOSTART = 300
 ID_SEP_QUIT = 310
 ID_REFRESH = 311
 ID_QUIT = 312
 
 LABEL_GUIDES = {
-    "compact": "CPU 100%  RAM 100%  DSK 100%",
-    "detailed": "CPU 100% | RAM 16.0G/16.0G | DSK 999G/999G",
+    "compact": "CPU 100%  RAM 100%  DSK 100%  ↓999K ↑999K",
+    "detailed": "CPU 100% | RAM 16.0G/16.0G | DSK 999G/999G | ↓999K/s ↑999K/s",
     "icon-only": "",
 }
 
@@ -108,12 +116,17 @@ class TrayResourceMonitorApp:
         self._open_window_on_start = open_window_on_start
         self._config_base_dir = config_base_dir
 
-        self._collector = SystemMetricsCollector(primary_mount=self._config.primary_mount)
+        self._collector = SystemMetricsCollector(
+            primary_mount=self._config.primary_mount,
+            primary_net_interface=self._config.primary_net_interface,
+        )
         self._last_snapshot: Optional[ResourceSnapshot] = None
         self._disk_signature: Tuple[str, ...] = ()
+        self._net_signature: Tuple[str, ...] = ()
         self._has_swap: bool = False
         self._disk_item_ids: Dict[str, int] = {}
         self._mount_choice_ids: Dict[str, int] = {}
+        self._net_choice_ids: Dict[str, int] = {}
 
         self._loop: Optional[GLib.MainLoop] = None
         self._conn: Optional[Gio.DBusConnection] = None
@@ -224,6 +237,7 @@ class TrayResourceMonitorApp:
     def _build_menu_items(self, snapshot: ResourceSnapshot) -> List[MenuItem]:
         self._disk_item_ids.clear()
         self._mount_choice_ids.clear()
+        self._net_choice_ids.clear()
 
         items: List[MenuItem] = [
             MenuItem(
@@ -270,6 +284,20 @@ class TrayResourceMonitorApp:
         else:
             items.append(MenuItem(item_id=ID_DISK_BASE, label="Disk  N/A", enabled=False))
 
+        # Live network row
+        items.append(
+            MenuItem(
+                item_id=ID_NET,
+                label=self._format_net_menu(snapshot),
+                enabled=True,
+                icon_data=render_menu_net_png(
+                    snapshot.network.rx_bytes_per_sec,
+                    snapshot.network.tx_bytes_per_sec,
+                ),
+                on_click=self.open_detail_window,
+            )
+        )
+
         items.append(MenuItem(item_id=ID_SEP_ACTIONS, item_type="separator"))
 
         items.append(
@@ -281,7 +309,7 @@ class TrayResourceMonitorApp:
             )
         )
 
-        # Compact format submenu
+        # Compact format submenu (includes Show Network in Tray toggle)
         format_children = [
             MenuItem(
                 item_id=ID_FORMAT_COMPACT,
@@ -303,6 +331,14 @@ class TrayResourceMonitorApp:
                 toggle_type="radio",
                 toggle_state=1 if self._config.label_format == "icon-only" else 0,
                 on_click=lambda: self.set_label_format("icon-only"),
+            ),
+            MenuItem(item_id=ID_FORMAT_SEP_NET, item_type="separator"),
+            MenuItem(
+                item_id=ID_FORMAT_SHOW_NET,
+                label="Show Network",
+                toggle_type="checkmark",
+                toggle_state=1 if self._config.show_net_in_tray else 0,
+                on_click=self.toggle_show_net,
             ),
         ]
         items.append(
@@ -354,6 +390,40 @@ class TrayResourceMonitorApp:
                     item_id=ID_MOUNT_MENU,
                     label="Disk",
                     children=mount_children,
+                )
+            )
+
+        # Network interface selector (only shown when > 1 interface exists)
+        if len(snapshot.network.interfaces) > 1:
+            active_if = self._config.primary_net_interface
+            self._net_choice_ids["auto"] = ID_NET_AUTO
+            net_children = [
+                MenuItem(
+                    item_id=ID_NET_AUTO,
+                    label="Auto (All)",
+                    toggle_type="radio",
+                    toggle_state=1 if active_if == "auto" else 0,
+                    on_click=lambda: self.set_primary_net_interface("auto"),
+                )
+            ]
+            for idx, iface in enumerate(snapshot.network.interfaces):
+                cid = ID_NET_BASE + idx
+                self._net_choice_ids[iface.name] = cid
+                state_dot = "● " if iface.is_up else "○ "
+                net_children.append(
+                    MenuItem(
+                        item_id=cid,
+                        label=f"{state_dot}{iface.name}",
+                        toggle_type="radio",
+                        toggle_state=1 if active_if == iface.name else 0,
+                        on_click=lambda n=iface.name: self.set_primary_net_interface(n),
+                    )
+                )
+            items.append(
+                MenuItem(
+                    item_id=ID_NET_MENU,
+                    label="Network",
+                    children=net_children,
                 )
             )
 
@@ -422,6 +492,13 @@ class TrayResourceMonitorApp:
         return f"{prefix} {pct:2d}% {bar} {format_bytes(disk.used_bytes, short=True)}/{format_bytes(disk.total_bytes, short=True)}"
 
     @staticmethod
+    def _format_net_menu(snapshot: ResourceSnapshot) -> str:
+        net = snapshot.network
+        rx = format_rate(net.rx_bytes_per_sec, short=True)
+        tx = format_rate(net.tx_bytes_per_sec, short=True)
+        return f"NET ↓{rx} ↑{tx}"
+
+    @staticmethod
     def _format_tooltip_body(snapshot: ResourceSnapshot) -> str:
         lines = [
             f"CPU: {snapshot.cpu.percent:.1f}% (Load {snapshot.cpu.load_avg[0]:.2f})",
@@ -432,6 +509,11 @@ class TrayResourceMonitorApp:
             lines.append(
                 f"Storage ({d.mountpoint}): {format_bytes(d.used_bytes)} / {format_bytes(d.total_bytes)} ({d.percent:.1f}%)"
             )
+        net = snapshot.network
+        iface_tag = f" ({net.active_interface})" if net.active_interface else ""
+        lines.append(
+            f"Network{iface_tag}: ↓{format_rate(net.rx_bytes_per_sec)}  ↑{format_rate(net.tx_bytes_per_sec)}"
+        )
         return "\n".join(lines)
 
     def refresh_now(self) -> None:
@@ -440,26 +522,42 @@ class TrayResourceMonitorApp:
         self._last_snapshot = snapshot
 
         disk_pct = snapshot.primary_disk.percent if snapshot.primary_disk else 0.0
-        label = format_tray_label(snapshot, mode=self._config.label_format)
+        label = format_tray_label(
+            snapshot,
+            mode=self._config.label_format,
+            show_net=self._config.show_net_in_tray,
+        )
         guide = LABEL_GUIDES.get(self._config.label_format, LABEL_GUIDES["compact"])
         pixmaps = render_icon_pixmaps(snapshot.cpu.percent, snapshot.memory.percent, disk_pct)
         tooltip = self._format_tooltip_body(snapshot)
 
         if self._menu is not None:
             new_sig = tuple(d.mountpoint for d in snapshot.disks)
+            new_net_sig = tuple(i.name for i in snapshot.network.interfaces)
             has_swap = snapshot.memory.swap_total_bytes > 0
-            if new_sig != self._disk_signature or has_swap != self._has_swap or not self._disk_item_ids:
+            if (
+                new_sig != self._disk_signature
+                or new_net_sig != self._net_signature
+                or has_swap != self._has_swap
+                or not self._disk_item_ids
+            ):
                 self._disk_signature = new_sig
+                self._net_signature = new_net_sig
                 self._has_swap = has_swap
                 self._menu.set_items(self._build_menu_items(snapshot), emit_layout=True)
             else:
                 label_updates = {
                     ID_CPU: self._format_cpu_menu(snapshot),
                     ID_RAM: self._format_ram_menu(snapshot),
+                    ID_NET: self._format_net_menu(snapshot),
                 }
                 icon_updates = {
                     ID_CPU: render_menu_gauge_png(snapshot.cpu.percent),
                     ID_RAM: render_menu_gauge_png(snapshot.memory.percent),
+                    ID_NET: render_menu_net_png(
+                        snapshot.network.rx_bytes_per_sec,
+                        snapshot.network.tx_bytes_per_sec,
+                    ),
                 }
                 if has_swap:
                     label_updates[ID_SWAP] = self._format_swap_menu(snapshot)
@@ -501,6 +599,26 @@ class TrayResourceMonitorApp:
                 ID_FORMAT_COMPACT: 1 if mode == "compact" else 0,
                 ID_FORMAT_DETAILED: 1 if mode == "detailed" else 0,
                 ID_FORMAT_ICON_ONLY: 1 if mode == "icon-only" else 0,
+            })
+        self.refresh_now()
+
+    def toggle_show_net(self) -> None:
+        self._config.show_net_in_tray = not self._config.show_net_in_tray
+        save_config(self._config, self._config_base_dir)
+        if self._menu is not None:
+            self._menu.update_toggle_states({
+                ID_FORMAT_SHOW_NET: 1 if self._config.show_net_in_tray else 0,
+            })
+        self.refresh_now()
+
+    def set_primary_net_interface(self, iface_name: str) -> None:
+        self._config.primary_net_interface = iface_name
+        self._collector.primary_net_interface = iface_name
+        save_config(self._config, self._config_base_dir)
+        if self._menu is not None:
+            self._menu.update_toggle_states({
+                cid: 1 if name == iface_name else 0
+                for name, cid in self._net_choice_ids.items()
             })
         self.refresh_now()
 
@@ -589,14 +707,22 @@ class TrayResourceMonitorApp:
             self._bus_owner_id = 0
 
 
-def print_snapshot_cli(primary_mount: str = "/", label_format: str = "compact") -> int:
-    """Print a one-shot CPU, RAM, and Storage summary to stdout."""
-    collector = SystemMetricsCollector(primary_mount=primary_mount)
+def print_snapshot_cli(
+    primary_mount: str = "/",
+    primary_net_interface: str = "auto",
+    label_format: str = "compact",
+    show_net: bool = True,
+) -> int:
+    """Print a one-shot CPU, RAM, Storage, and Network summary to stdout."""
+    collector = SystemMetricsCollector(
+        primary_mount=primary_mount,
+        primary_net_interface=primary_net_interface,
+    )
     time.sleep(0.15)
     snap = collector.collect(record_history=False)
 
     print(f"=== {__app_name__} v{__version__} ===")
-    print(f"Tray Label : {format_tray_label(snap, mode=label_format) or '(icon-only)'}")
+    print(f"Tray Label : {format_tray_label(snap, mode=label_format, show_net=show_net) or '(icon-only)'}")
     temp = f" | Temp: {snap.cpu.temperature_c:.0f}°C" if snap.cpu.temperature_c is not None else ""
     l1, l5, l15 = snap.cpu.load_avg
     cores = "core" if snap.cpu.core_count == 1 else "cores"
@@ -628,13 +754,27 @@ def print_snapshot_cli(primary_mount: str = "/", label_format: str = "compact") 
             f"{format_bytes(d.used_bytes)} / {format_bytes(d.total_bytes)} "
             f"({d.percent:.1f}%) | Free: {format_bytes(d.free_bytes)}"
         )
+
+    net = snap.network
+    iface_tag = f" ({net.active_interface})" if net.active_interface else ""
+    print(
+        f"Network    : ↓{format_rate(net.rx_bytes_per_sec)}  ↑{format_rate(net.tx_bytes_per_sec)}{iface_tag} "
+        f"| Total: ↓{format_bytes(net.rx_total_bytes)} ↑{format_bytes(net.tx_total_bytes)}"
+    )
+    for iface in net.interfaces:
+        state = "UP" if iface.is_up else "DOWN"
+        print(
+            f"    {iface.name:<16} [{state:<4}] ↓{format_rate(iface.rx_bytes_per_sec):<11} "
+            f"↑{format_rate(iface.tx_bytes_per_sec):<11} "
+            f"(Total ↓{format_bytes(iface.rx_total_bytes)} ↑{format_bytes(iface.tx_total_bytes)})"
+        )
     return 0
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog=__app_id__,
-        description="Display real-time CPU, RAM, and Storage usage in the Linux system tray.",
+        description="Display real-time CPU, RAM, Storage, and Network usage in the Linux system tray.",
     )
     parser.add_argument(
         "--interval",
@@ -655,6 +795,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Primary storage mountpoint displayed in the tray bar (default: /).",
     )
     parser.add_argument(
+        "--net-iface",
+        type=str,
+        default=None,
+        help="Network interface to monitor, or 'auto' for all physical NICs (default: auto).",
+    )
+    parser.add_argument(
+        "--no-net",
+        action="store_true",
+        help="Hide live network speed from the top tray bar label.",
+    )
+    parser.add_argument(
         "--window",
         action="store_true",
         help="Open the GTK3 detailed monitor window immediately on startup.",
@@ -662,7 +813,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--once",
         action="store_true",
-        help="Print a single CPU/RAM/Storage snapshot to stdout and exit.",
+        help="Print a single CPU/RAM/Storage/Network snapshot to stdout and exit.",
     )
     parser.add_argument(
         "--install-autostart",
@@ -703,6 +854,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         cfg.label_format = args.format
     if args.mount is not None:
         cfg.primary_mount = args.mount
+    if args.net_iface is not None:
+        cfg.primary_net_interface = args.net_iface
+    if args.no_net:
+        cfg.show_net_in_tray = False
     cfg.sanitize()
 
     if args.install_autostart:
@@ -716,7 +871,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0 if ok else 1
 
     if args.once:
-        return print_snapshot_cli(primary_mount=cfg.primary_mount, label_format=cfg.label_format)
+        return print_snapshot_cli(
+            primary_mount=cfg.primary_mount,
+            primary_net_interface=cfg.primary_net_interface,
+            label_format=cfg.label_format,
+            show_net=cfg.show_net_in_tray,
+        )
 
     app = TrayResourceMonitorApp(config=cfg, open_window_on_start=args.window)
     return app.run()

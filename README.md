@@ -4,7 +4,7 @@
 
 # Tacho RM
 
-**Real-time CPU, RAM, and Storage usage in your Linux system tray.**  
+**Real-time CPU, RAM, Storage, and Network usage in your Linux system tray.**  
 Lightweight, zero `pip` dependencies, Wayland & X11 ready.
 
 [![Python](https://img.shields.io/badge/Python-3.8%2B-3776ab?style=flat-square&logo=python&logoColor=white)](#requirements)
@@ -28,11 +28,12 @@ The result is a crisp, responsive tray indicator that works out of the box on **
 
 - **Live Tacho V2 Tray Icon** — Minimalist dual-tone white & signal-orange tachometer icon whose needle moves dynamically with system load, switching to alert red when any resource hits `>= 85%`.
 - **Live Top-Bar Readout (`XAyatanaLabel`)** — Switch display modes on the fly from the tray menu:
-  - **Compact Percent**: `CPU 14%  RAM 52%  DSK 68%`
-  - **Detailed Capacity**: `CPU 14% | RAM 4.0G/7.6G | DSK 299G/457G`
+  - **Compact Percent**: `CPU 14%  RAM 52%  DSK 68%  ↓120K ↑18K`
+  - **Detailed Capacity**: `CPU 14% | RAM 4.0G/7.6G | DSK 299G/457G | ↓120K/s ↑18K/s`
   - **Icon Only**: Keeps your top panel ultra-clean
-- **Compact, Scannable Dropdown Menu** — Tightly spaced live rows for CPU, RAM, Swap, and mounted Storage partitions with 6-block progress bars (`████░░`), color-coded radial ring indicators (green `< 60%`, amber `60–84%`, red `>= 85%`), and quick controls without visual clutter.
-- **GTK3 + Cairo Detailed Monitor Window** — Click any metric row or *Detail Monitor* for live 60-sample rolling sparkline charts, per-core CPU bars, memory/cache/swap breakdown, and a full partition list.
+  - **Toggle Network in Tray**: Show or hide live `↓ / ↑` speeds in the top bar directly from `Label ▸ Show Network`
+- **Compact, Scannable Dropdown Menu** — Tightly spaced live rows for CPU, RAM, Swap, mounted Storage partitions, and Network throughput (`↓ / ↑`) with 6-block progress bars (`████░░`), color-coded radial ring indicators (green `< 60%`, amber `60–84%`, red `>= 85%`), live dual-arrow network activity icon, and quick controls without visual clutter.
+- **GTK3 + Cairo Detailed Monitor Window** — Click any metric row or *Detail Monitor* for live 60-sample rolling sparkline charts (CPU, RAM, and auto-scaling dual-series Download/Upload Network chart), per-core CPU bars, memory/cache/swap breakdown, partition list, and per-interface network stats.
 - **Built for Daily Use** — Single-instance D-Bus guard prevents duplicate tray icons, automatic re-registration survives GNOME Shell / panel restarts, and preferences persist cleanly in `~/.config/tacho-rm/config.json`.
 
 ### Dropdown Preview
@@ -42,6 +43,7 @@ CPU 24% ██░░░░ 52°C       [Ring]
 RAM 58% ████░░ 4.4G/7.6G  [Ring]
 Swp 68% ████░░ 1.4G/2.0G  [Ring]
 DSK 69% ████░░ 299G/457G  [Ring]
+NET ↓1.2M/s ↑240K/s       [↓ ↑ ]
 ────────────────────────────────
 Detail Monitor
 Label     ▸
@@ -124,8 +126,10 @@ You can also launch **Tacho RM** directly from your desktop application menu, or
 | `--interval SECONDS` | Override polling interval in seconds (default: `2`, menu presets: `1, 2, 5, 10`). |
 | `--format MODE` | Override tray label format: `compact`, `detailed`, or `icon-only`. |
 | `--mount PATH` | Primary storage mountpoint shown in the tray bar (default: `/`). |
+| `--net-iface IFACE` | Network interface to monitor, or `auto` for all physical NICs (default: `auto`). |
+| `--no-net` | Hide live network speed from the top tray bar label. |
 | `--window` | Open the GTK3 detailed monitor window immediately on startup. |
-| `--once` | Print a one-shot CPU, RAM, and Storage snapshot to stdout and exit. |
+| `--once` | Print a one-shot CPU, RAM, Storage, and Network snapshot to stdout and exit. |
 | `--install-autostart` | Create `~/.config/autostart/tacho-rm.desktop`. |
 | `--remove-autostart` | Remove `~/.config/autostart/tacho-rm.desktop`. |
 | `--debug` | Enable verbose debug logging to `stderr`. |
@@ -156,7 +160,9 @@ User preferences are saved automatically whenever you change settings in the tra
 {
   "interval_seconds": 2,
   "label_format": "compact",
-  "primary_mount": "/"
+  "primary_mount": "/",
+  "show_net_in_tray": true,
+  "primary_net_interface": "auto"
 }
 ```
 

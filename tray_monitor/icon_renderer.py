@@ -256,6 +256,54 @@ def render_menu_logo_png(size: int = 32) -> bytes:
     return buf.getvalue()
 
 
+@lru_cache(maxsize=8)
+def _render_menu_net_png_cached(rx_active: bool, tx_active: bool, size: int) -> bytes:
+    """Render a crisp dual-arrow (↓ / ↑) network activity indicator PNG for DBusMenu."""
+    surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, size, size)
+    cr = cairo.Context(surface)
+    s = float(size)
+
+    idle_col = (0.58, 0.64, 0.72, 0.55)
+    rx_col = (0.220, 0.741, 0.973, 1.0) if rx_active else idle_col  # Sky Cyan
+    tx_col = (0.961, 0.620, 0.043, 1.0) if tx_active else idle_col  # Warm Amber
+
+    cr.set_line_cap(cairo.LINE_CAP_ROUND)
+    cr.set_line_join(cairo.LINE_JOIN_ROUND)
+    sw = max(2.0, s * 0.115)
+    cr.set_line_width(sw)
+
+    # Left downward arrow (Download ↓)
+    lx = s * 0.32
+    cr.set_source_rgba(*rx_col)
+    cr.move_to(lx, s * 0.20)
+    cr.line_to(lx, s * 0.78)
+    cr.move_to(lx - s * 0.16, s * 0.60)
+    cr.line_to(lx, s * 0.78)
+    cr.line_to(lx + s * 0.16, s * 0.60)
+    cr.stroke()
+
+    # Right upward arrow (Upload ↑)
+    rx_x = s * 0.68
+    cr.set_source_rgba(*tx_col)
+    cr.move_to(rx_x, s * 0.80)
+    cr.line_to(rx_x, s * 0.22)
+    cr.move_to(rx_x - s * 0.16, s * 0.40)
+    cr.line_to(rx_x, s * 0.22)
+    cr.line_to(rx_x + s * 0.16, s * 0.40)
+    cr.stroke()
+
+    buf = io.BytesIO()
+    surface.write_to_png(buf)
+    return buf.getvalue()
+
+
+def render_menu_net_png(rx_bytes_per_sec: float, tx_bytes_per_sec: float, size: int = 32) -> bytes:
+    """Return PNG bytes for a crisp download/upload activity indicator icon."""
+    rx_active = rx_bytes_per_sec >= 1024.0
+    tx_active = tx_bytes_per_sec >= 1024.0
+    return _render_menu_net_png_cached(rx_active, tx_active, size)
+
+
 def format_progress_bar(percent: float, width: int = 10) -> str:
     """Render a crisp compact Unicode progress bar (e.g. '██████░░░░')."""
     clamped = max(0.0, min(100.0, percent))

@@ -1,4 +1,4 @@
-"""Tacho RM — lightweight Linux system tray monitor for CPU, RAM, and Storage."""
+"""Tacho RM — lightweight Linux system tray monitor for CPU, RAM, Storage, and Network."""
 
 __app_name__ = "Tacho RM"
 __app_id__ = "tacho-rm"

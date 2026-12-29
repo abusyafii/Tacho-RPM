@@ -41,7 +41,7 @@ write_desktop_file() {
 [Desktop Entry]
 Type=Application
 Name=${APP_NAME}
-Comment=Real-time CPU, RAM, and Storage usage monitor in the system tray
+Comment=Real-time CPU, RAM, Storage, and Network monitor in the system tray
 Exec=${EXEC_LINK}
 Icon=${ICON_PATH}
 Terminal=false

@@ -56,6 +56,32 @@ IGNORED_MOUNT_PREFIXES = (
     "/boot/efi",
 )
 
+# Loopback and container/bridge interfaces excluded from host network totals
+IGNORED_NET_PREFIXES = (
+    "lo",
+    "docker",
+    "br-",
+    "veth",
+    "virbr",
+    "cni",
+    "flannel",
+    "kube",
+    "cali",
+    "podman",
+    "lxcbr",
+    "virnic",
+)
+
+# Virtual tunnel/VPN prefixes excluded from aggregate auto-sum when physical NICs exist
+VPN_NET_PREFIXES = (
+    "tun",
+    "tap",
+    "wg",
+    "tailscale",
+    "zt",
+    "ppp",
+)
+
 
 @dataclass(frozen=True)
 class CpuSample:
@@ -124,14 +150,47 @@ class DiskMetrics:
 
 
 @dataclass(frozen=True)
+class NetSample:
+    """Raw cumulative network byte counters parsed from /proc/net/dev."""
+
+    rx_bytes: int
+    tx_bytes: int
+
+
+@dataclass(frozen=True)
+class NetInterfaceMetrics:
+    """Per-interface live throughput and cumulative byte counters."""
+
+    name: str
+    rx_bytes_per_sec: float
+    tx_bytes_per_sec: float
+    rx_total_bytes: int
+    tx_total_bytes: int
+    is_up: bool
+
+
+@dataclass(frozen=True)
+class NetworkMetrics:
+    """Aggregated (or selected interface) live network metrics."""
+
+    rx_bytes_per_sec: float = 0.0
+    tx_bytes_per_sec: float = 0.0
+    rx_total_bytes: int = 0
+    tx_total_bytes: int = 0
+    active_interface: Optional[str] = None
+    interfaces: Tuple[NetInterfaceMetrics, ...] = ()
+
+
+@dataclass(frozen=True)
 class ResourceSnapshot:
-    """Complete point-in-time snapshot of CPU, RAM, and Storage."""
+    """Complete point-in-time snapshot of CPU, RAM, Storage, and Network."""
 
     timestamp: float
     cpu: CpuMetrics
     memory: MemoryMetrics
     disks: Tuple[DiskMetrics, ...]
     primary_disk: Optional[DiskMetrics]
+    network: NetworkMetrics = field(default_factory=NetworkMetrics)
 
 
 def format_bytes(num_bytes: int, short: bool = False) -> str:
@@ -149,6 +208,94 @@ def format_bytes(num_bytes: int, short: bool = False) -> str:
     if short:
         return f"{value:.{decimals}f}{units[idx]}"
     return f"{value:.{decimals}f} {units[idx]}"
+
+
+def format_rate(bytes_per_sec: float, short: bool = False, compact_unit: bool = False) -> str:
+    """Format network throughput (bytes/sec) into readable speed units.
+
+    - full (`short=False`): '0 B/s', '42.5 KiB/s', '3.2 MiB/s'
+    - short (`short=True`): '0B/s', '42K/s', '3.2M/s'
+    - compact (`short=True, compact_unit=True`): '0K', '42K', '3.2M' (ultra-short for top bar)
+    """
+    value = max(0.0, float(bytes_per_sec))
+    if short and compact_unit:
+        if value < 1024.0:
+            return f"{int(round(value))}B" if value > 0 else "0K"
+        units = ("B", "K", "M", "G", "T")
+        idx = 0
+        while value >= 1024.0 and idx < len(units) - 1:
+            value /= 1024.0
+            idx += 1
+        decimals = 1 if (idx >= 2 and value < 10.0) else 0
+        return f"{value:.{decimals}f}{units[idx]}"
+
+    units = ("B/s", "K/s", "M/s", "G/s", "T/s") if short else ("B/s", "KiB/s", "MiB/s", "GiB/s", "TiB/s")
+    idx = 0
+    while value >= 1024.0 and idx < len(units) - 1:
+        value /= 1024.0
+        idx += 1
+
+    if idx == 0:
+        return f"{int(round(value))}{units[idx]}" if short else f"{int(round(value))} {units[idx]}"
+    decimals = 1 if value < 10.0 else 0 if short else (1 if value < 100.0 else 0)
+    if short:
+        return f"{value:.{decimals}f}{units[idx]}"
+    return f"{value:.{decimals}f} {units[idx]}"
+
+
+def _is_ignored_net_interface(name: str) -> bool:
+    if name == "lo":
+        return True
+    return any(name.startswith(prefix) for prefix in IGNORED_NET_PREFIXES if prefix != "lo")
+
+
+def _is_vpn_or_tunnel(name: str) -> bool:
+    return any(name.startswith(prefix) for prefix in VPN_NET_PREFIXES)
+
+
+def _read_interface_is_up(name: str) -> bool:
+    try:
+        with open(f"/sys/class/net/{name}/operstate", "r", encoding="utf-8") as f:
+            state = f.read().strip().lower()
+        return state == "up"
+    except OSError:
+        return False
+
+
+def _is_physical_interface(name: str) -> bool:
+    if _is_vpn_or_tunnel(name):
+        return False
+    sys_path = f"/sys/class/net/{name}"
+    if os.path.exists(sys_path):
+        try:
+            real = os.path.realpath(sys_path)
+            if real.startswith("/sys/devices/virtual/"):
+                return False
+        except OSError:
+            pass
+    return True
+
+
+def parse_proc_net_dev(content: str) -> Dict[str, NetSample]:
+    """Parse /proc/net/dev into a dict of {interface_name: NetSample} excluding loopback/bridge noise."""
+    samples: Dict[str, NetSample] = {}
+    for line in content.splitlines()[2:]:
+        if ":" not in line:
+            continue
+        raw_name, rest = line.split(":", 1)
+        name = raw_name.strip()
+        if not name or _is_ignored_net_interface(name):
+            continue
+        fields = rest.split()
+        if len(fields) < 9:
+            continue
+        try:
+            rx_bytes = int(fields[0])
+            tx_bytes = int(fields[8])
+        except ValueError:
+            continue
+        samples[name] = NetSample(rx_bytes=rx_bytes, tx_bytes=tx_bytes)
+    return samples
 
 
 def parse_proc_stat(content: str) -> Tuple[Optional[CpuSample], Dict[str, CpuSample]]:
@@ -342,34 +489,49 @@ def read_cpu_temperature() -> Optional[float]:
 
 @dataclass
 class MetricsHistory:
-    """Rolling ring-buffer of recent CPU, RAM, and primary Storage percentages."""
+    """Rolling ring-buffer of recent CPU, RAM, Storage, and Network metrics."""
 
     maxlen: int = 60
     cpu: Deque[float] = field(init=False)
     ram: Deque[float] = field(init=False)
     disk: Deque[float] = field(init=False)
+    net_rx: Deque[float] = field(init=False)
+    net_tx: Deque[float] = field(init=False)
 
     def __post_init__(self) -> None:
         self.cpu = deque(maxlen=self.maxlen)
         self.ram = deque(maxlen=self.maxlen)
         self.disk = deque(maxlen=self.maxlen)
+        self.net_rx = deque(maxlen=self.maxlen)
+        self.net_tx = deque(maxlen=self.maxlen)
 
     def append(self, snapshot: ResourceSnapshot) -> None:
         self.cpu.append(snapshot.cpu.percent)
         self.ram.append(snapshot.memory.percent)
         disk_pct = snapshot.primary_disk.percent if snapshot.primary_disk else 0.0
         self.disk.append(disk_pct)
+        self.net_rx.append(snapshot.network.rx_bytes_per_sec)
+        self.net_tx.append(snapshot.network.tx_bytes_per_sec)
 
 
 class SystemMetricsCollector:
-    """Stateful collector for CPU, RAM, and Storage usage with rolling history."""
+    """Stateful collector for CPU, RAM, Storage, and Network usage with rolling history."""
 
-    def __init__(self, primary_mount: str = "/", history_size: int = 60) -> None:
+    def __init__(
+        self,
+        primary_mount: str = "/",
+        primary_net_interface: str = "auto",
+        history_size: int = 60,
+    ) -> None:
         self.primary_mount = primary_mount
+        self.primary_net_interface = primary_net_interface
         self.history = MetricsHistory(maxlen=history_size)
         self._prev_cpu_total: Optional[CpuSample] = None
         self._prev_cpu_cores: Dict[str, CpuSample] = {}
+        self._prev_net: Dict[str, NetSample] = {}
+        self._prev_net_time: Optional[float] = None
         self._prime_cpu()
+        self._prime_network()
 
     def _prime_cpu(self) -> None:
         """Read initial /proc/stat sample so the first delta measurement is accurate."""
@@ -378,6 +540,15 @@ class SystemMetricsCollector:
                 total, cores = parse_proc_stat(f.read())
             self._prev_cpu_total = total
             self._prev_cpu_cores = cores
+        except OSError:
+            pass
+
+    def _prime_network(self) -> None:
+        """Read initial /proc/net/dev sample so the first rate delta is accurate."""
+        try:
+            with open("/proc/net/dev", "r", encoding="utf-8") as f:
+                self._prev_net = parse_proc_net_dev(f.read())
+            self._prev_net_time = time.monotonic()
         except OSError:
             pass
 
@@ -495,24 +666,117 @@ class SystemMetricsCollector:
 
         return tuple(disks), primary
 
+    def _collect_network(self) -> NetworkMetrics:
+        now = time.monotonic()
+        try:
+            with open("/proc/net/dev", "r", encoding="utf-8") as f:
+                curr_samples = parse_proc_net_dev(f.read())
+        except OSError:
+            return NetworkMetrics()
+
+        dt = (now - self._prev_net_time) if self._prev_net_time is not None else 0.0
+        interfaces: List[NetInterfaceMetrics] = []
+
+        for name in sorted(curr_samples.keys()):
+            curr = curr_samples[name]
+            prev = self._prev_net.get(name)
+            if prev is not None and dt > 0.01:
+                rx_rate = max(0, curr.rx_bytes - prev.rx_bytes) / dt
+                tx_rate = max(0, curr.tx_bytes - prev.tx_bytes) / dt
+            else:
+                rx_rate = 0.0
+                tx_rate = 0.0
+            interfaces.append(
+                NetInterfaceMetrics(
+                    name=name,
+                    rx_bytes_per_sec=rx_rate,
+                    tx_bytes_per_sec=tx_rate,
+                    rx_total_bytes=curr.rx_bytes,
+                    tx_total_bytes=curr.tx_bytes,
+                    is_up=_read_interface_is_up(name),
+                )
+            )
+
+        self._prev_net = curr_samples
+        self._prev_net_time = now
+
+        # Sort active UP interfaces first, then physical before virtual, then by name
+        interfaces.sort(
+            key=lambda iface: (
+                0 if iface.is_up else 1,
+                0 if _is_physical_interface(iface.name) else 1,
+                iface.name,
+            )
+        )
+
+        # Select specific interface if configured, otherwise aggregate physical NICs
+        selected: Optional[NetInterfaceMetrics] = None
+        if self.primary_net_interface and self.primary_net_interface != "auto":
+            for iface in interfaces:
+                if iface.name == self.primary_net_interface:
+                    selected = iface
+                    break
+
+        if selected is not None:
+            return NetworkMetrics(
+                rx_bytes_per_sec=selected.rx_bytes_per_sec,
+                tx_bytes_per_sec=selected.tx_bytes_per_sec,
+                rx_total_bytes=selected.rx_total_bytes,
+                tx_total_bytes=selected.tx_total_bytes,
+                active_interface=selected.name,
+                interfaces=tuple(interfaces),
+            )
+
+        # Auto mode: sum physical interfaces (or all non-loopback if no physical NIC exists)
+        physical = [i for i in interfaces if _is_physical_interface(i.name)]
+        pool = physical if physical else interfaces
+
+        rx_sum = sum(i.rx_bytes_per_sec for i in pool)
+        tx_sum = sum(i.tx_bytes_per_sec for i in pool)
+        rx_tot = sum(i.rx_total_bytes for i in pool)
+        tx_tot = sum(i.tx_total_bytes for i in pool)
+
+        active_name: Optional[str] = None
+        up_pool = [i for i in pool if i.is_up]
+        if up_pool:
+            # Prefer interface with highest current throughput, else first UP interface
+            active_name = max(up_pool, key=lambda i: i.rx_bytes_per_sec + i.tx_bytes_per_sec).name
+        elif pool:
+            active_name = pool[0].name
+
+        return NetworkMetrics(
+            rx_bytes_per_sec=rx_sum,
+            tx_bytes_per_sec=tx_sum,
+            rx_total_bytes=rx_tot,
+            tx_total_bytes=tx_tot,
+            active_interface=active_name,
+            interfaces=tuple(interfaces),
+        )
+
     def collect(self, record_history: bool = True) -> ResourceSnapshot:
-        """Collect a fresh snapshot of CPU, RAM, and Storage."""
+        """Collect a fresh snapshot of CPU, RAM, Storage, and Network."""
         cpu = self._collect_cpu()
         memory = self._collect_memory()
         disks, primary_disk = self._collect_disks()
+        network = self._collect_network()
         snapshot = ResourceSnapshot(
             timestamp=time.time(),
             cpu=cpu,
             memory=memory,
             disks=disks,
             primary_disk=primary_disk,
+            network=network,
         )
         if record_history:
             self.history.append(snapshot)
         return snapshot
 
 
-def format_tray_label(snapshot: ResourceSnapshot, mode: str = "compact") -> str:
+def format_tray_label(
+    snapshot: ResourceSnapshot,
+    mode: str = "compact",
+    show_net: bool = True,
+) -> str:
     """Format the live text label shown in the top tray bar (XAyatanaLabel)."""
     if mode == "icon-only":
         return ""
@@ -521,6 +785,7 @@ def format_tray_label(snapshot: ResourceSnapshot, mode: str = "compact") -> str:
     ram_pct = round(snapshot.memory.percent)
     disk = snapshot.primary_disk
     disk_pct = round(disk.percent) if disk else 0
+    net = snapshot.network
 
     if mode == "detailed":
         ram_used = format_bytes(snapshot.memory.used_bytes, short=True)
@@ -531,7 +796,17 @@ def format_tray_label(snapshot: ResourceSnapshot, mode: str = "compact") -> str:
             dsk_part = f"DSK {dsk_used}/{dsk_total}"
         else:
             dsk_part = "DSK N/A"
-        return f"CPU {cpu_pct:2d}% | RAM {ram_used}/{ram_total} | {dsk_part}"
+        base = f"CPU {cpu_pct:2d}% | RAM {ram_used}/{ram_total} | {dsk_part}"
+        if show_net:
+            rx = format_rate(net.rx_bytes_per_sec, short=True)
+            tx = format_rate(net.tx_bytes_per_sec, short=True)
+            return f"{base} | ↓{rx} ↑{tx}"
+        return base
 
     # Default: "compact"
-    return f"CPU {cpu_pct:2d}%  RAM {ram_pct:2d}%  DSK {disk_pct:2d}%"
+    base = f"CPU {cpu_pct:2d}%  RAM {ram_pct:2d}%  DSK {disk_pct:2d}%"
+    if show_net:
+        rx = format_rate(net.rx_bytes_per_sec, short=True, compact_unit=True)
+        tx = format_rate(net.tx_bytes_per_sec, short=True, compact_unit=True)
+        return f"{base}  ↓{rx} ↑{tx}"
+    return base

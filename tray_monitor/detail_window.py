@@ -18,7 +18,7 @@ gi.require_version("Gdk", "3.0")
 from gi.repository import Gdk, Gtk  # noqa: E402
 
 from . import __app_name__, __version__
-from .metrics import MetricsHistory, ResourceSnapshot, format_bytes
+from .metrics import MetricsHistory, ResourceSnapshot, format_bytes, format_rate
 
 
 CSS_STYLE = b"""
@@ -187,8 +187,127 @@ class SparklineChart(Gtk.DrawingArea):
         return False
 
 
+class DualSparklineChart(Gtk.DrawingArea):
+    """Auto-scaling Cairo dual-series chart for live Download (RX) & Upload (TX) rates."""
+
+    def __init__(
+        self,
+        rx_rgb: tuple[float, float, float] = (0.22, 0.74, 0.97),
+        tx_rgb: tuple[float, float, float] = (0.96, 0.62, 0.04),
+        maxlen: int = 60,
+    ) -> None:
+        super().__init__()
+        self._rx_rgb = rx_rgb
+        self._tx_rgb = tx_rgb
+        self._maxlen = maxlen
+        self._rx_samples: List[float] = []
+        self._tx_samples: List[float] = []
+        self.set_size_request(-1, 68)
+        self.connect("draw", self._on_draw)
+
+    def set_samples(self, rx_samples: Sequence[float], tx_samples: Sequence[float]) -> None:
+        self._rx_samples = list(rx_samples)
+        self._tx_samples = list(tx_samples)
+        self.queue_draw()
+
+    def _draw_series(
+        self,
+        cr: cairo.Context,
+        samples: Sequence[float],
+        rgb: tuple[float, float, float],
+        max_val: float,
+        pad_x: float,
+        pad_y: float,
+        plot_w: float,
+        plot_h: float,
+    ) -> None:
+        if len(samples) < 2:
+            return
+        count = len(samples)
+        step = plot_w / max(1, self._maxlen - 1)
+        start_x = pad_x + plot_w - (count - 1) * step
+
+        points = []
+        for idx, val in enumerate(samples):
+            frac = max(0.0, min(1.0, val / max_val))
+            px = start_x + idx * step
+            py = pad_y + plot_h * (1.0 - frac)
+            points.append((px, py))
+
+        red, green, blue = rgb
+        grad = cairo.LinearGradient(0, pad_y, 0, pad_y + plot_h)
+        grad.add_color_stop_rgba(0.0, red, green, blue, 0.28)
+        grad.add_color_stop_rgba(1.0, red, green, blue, 0.02)
+
+        cr.move_to(points[0][0], pad_y + plot_h)
+        for px, py in points:
+            cr.line_to(px, py)
+        cr.line_to(points[-1][0], pad_y + plot_h)
+        cr.close_path()
+        cr.set_source(grad)
+        cr.fill()
+
+        cr.move_to(points[0][0], points[0][1])
+        for px, py in points[1:]:
+            cr.line_to(px, py)
+        cr.set_source_rgba(red, green, blue, 0.95)
+        cr.set_line_width(1.9)
+        cr.set_line_join(cairo.LINE_JOIN_ROUND)
+        cr.set_line_cap(cairo.LINE_CAP_ROUND)
+        cr.stroke()
+
+        lx, ly = points[-1]
+        cr.arc(lx, ly, 2.8, 0, 6.2832)
+        cr.set_source_rgba(red, green, blue, 1.0)
+        cr.fill()
+
+    def _on_draw(self, _widget: Gtk.Widget, cr: cairo.Context) -> bool:
+        alloc = self.get_allocation()
+        w = max(1, alloc.width)
+        h = max(1, alloc.height)
+        pad_x = 4.0
+        pad_y = 6.0
+        plot_w = max(1.0, w - 2 * pad_x)
+        plot_h = max(1.0, h - 2 * pad_y)
+
+        # Rounded dark chart background
+        r = 6.0
+        cr.new_sub_path()
+        cr.arc(w - r, r, r, -1.5708, 0)
+        cr.arc(w - r, h - r, r, 0, 1.5708)
+        cr.arc(r, h - r, r, 1.5708, 3.1416)
+        cr.arc(r, r, r, 3.1416, 4.7124)
+        cr.close_path()
+        cr.set_source_rgba(0.059, 0.090, 0.165, 1.0)
+        cr.fill_preserve()
+        cr.set_source_rgba(0.20, 0.255, 0.333, 0.8)
+        cr.set_line_width(1.0)
+        cr.stroke()
+
+        # Subtle horizontal grid lines
+        cr.set_source_rgba(0.39, 0.45, 0.55, 0.22)
+        cr.set_line_width(1.0)
+        for frac in (0.25, 0.5, 0.75):
+            gy = pad_y + plot_h * (1.0 - frac)
+            cr.move_to(pad_x, gy)
+            cr.line_to(w - pad_x, gy)
+            cr.stroke()
+
+        # Auto-scale ceiling (minimum 16 KiB/s so idle noise doesn't look maxed out)
+        peak = max(
+            max(self._rx_samples, default=0.0),
+            max(self._tx_samples, default=0.0),
+            16.0 * 1024.0,
+        )
+        max_val = peak * 1.15
+
+        self._draw_series(cr, self._rx_samples, self._rx_rgb, max_val, pad_x, pad_y, plot_w, plot_h)
+        self._draw_series(cr, self._tx_samples, self._tx_rgb, max_val, pad_x, pad_y, plot_w, plot_h)
+        return False
+
+
 class DetailMonitorWindow(Gtk.Window):
-    """Live GTK3 window showing CPU, RAM, and Storage charts & details."""
+    """Live GTK3 window showing CPU, RAM, Storage, and Network charts & details."""
 
     def __init__(
         self,
@@ -200,10 +319,12 @@ class DetailMonitorWindow(Gtk.Window):
         self._core_bars: List[tuple[Gtk.Label, Gtk.ProgressBar]] = []
         self._disk_signature: tuple[str, ...] = ()
         self._disk_rows: List[tuple[Gtk.Label, Gtk.ProgressBar, Gtk.Label]] = []
+        self._net_signature: tuple[str, ...] = ()
+        self._net_rows: List[tuple[Gtk.Label, Gtk.Label]] = []
 
         self._install_css()
         self.get_style_context().add_class("rm-window")
-        self.set_default_size(560, 560)
+        self.set_default_size(560, 660)
         self.set_border_width(12)
         self.set_position(Gtk.WindowPosition.CENTER)
 
@@ -217,7 +338,7 @@ class DetailMonitorWindow(Gtk.Window):
         header = Gtk.HeaderBar()
         header.set_show_close_button(True)
         header.props.title = __app_name__
-        header.props.subtitle = f"CPU • RAM • Storage (v{__version__})"
+        header.props.subtitle = f"CPU • RAM • Storage • Network (v{__version__})"
         refresh_btn = Gtk.Button.new_from_icon_name("view-refresh-symbolic", Gtk.IconSize.BUTTON)
         refresh_btn.set_tooltip_text("Refresh now")
         refresh_btn.connect("clicked", self._on_refresh_clicked)
@@ -305,6 +426,30 @@ class DetailMonitorWindow(Gtk.Window):
         disk_card.pack_start(self._disk_list_box, False, False, 4)
         main_box.pack_start(disk_card, False, False, 0)
 
+        # --- Network Card ---
+        net_card = self._make_card()
+        net_head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        net_title = Gtk.Label(label="NETWORK")
+        net_title.set_xalign(0.0)
+        net_title.get_style_context().add_class("rm-section-title")
+        self._net_value = Gtk.Label(label="↓0 B/s  ↑0 B/s")
+        self._net_value.get_style_context().add_class("rm-big-value")
+        net_head.pack_start(net_title, True, True, 0)
+        net_head.pack_end(self._net_value, False, False, 0)
+        net_card.pack_start(net_head, False, False, 0)
+
+        self._net_meta = Gtk.Label(label="Total: —")
+        self._net_meta.set_xalign(0.0)
+        self._net_meta.get_style_context().add_class("rm-meta")
+        net_card.pack_start(self._net_meta, False, False, 0)
+
+        self._net_chart = DualSparklineChart()
+        net_card.pack_start(self._net_chart, False, False, 4)
+
+        self._net_list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        net_card.pack_start(self._net_list_box, False, False, 2)
+        main_box.pack_start(net_card, False, False, 0)
+
         self.show_all()
         self.hide()
 
@@ -384,6 +529,29 @@ class DetailMonitorWindow(Gtk.Window):
             self._disk_rows.append((top, bar, meta))
         self._disk_list_box.show_all()
 
+    def _ensure_net_rows(self, snapshot: ResourceSnapshot) -> None:
+        sig = tuple(i.name for i in snapshot.network.interfaces)
+        if sig == self._net_signature:
+            return
+        self._net_signature = sig
+        for child in self._net_list_box.get_children():
+            self._net_list_box.remove(child)
+        self._net_rows.clear()
+
+        for iface in snapshot.network.interfaces:
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            name_lbl = Gtk.Label(label=iface.name)
+            name_lbl.set_xalign(0.0)
+            name_lbl.get_style_context().add_class("rm-disk-title")
+            rate_lbl = Gtk.Label(label="")
+            rate_lbl.set_xalign(1.0)
+            rate_lbl.get_style_context().add_class("rm-meta")
+            row.pack_start(name_lbl, True, True, 0)
+            row.pack_end(rate_lbl, False, False, 0)
+            self._net_list_box.pack_start(row, False, False, 0)
+            self._net_rows.append((name_lbl, rate_lbl))
+        self._net_list_box.show_all()
+
     def update(self, snapshot: ResourceSnapshot, history: MetricsHistory) -> None:
         """Update all widgets from the latest ResourceSnapshot."""
         # CPU
@@ -439,4 +607,32 @@ class DetailMonitorWindow(Gtk.Window):
             meta.set_text(
                 f"Used: {format_bytes(disk.used_bytes)} / {format_bytes(disk.total_bytes)} "
                 f"({disk.percent:.1f}%)  •  Free: {format_bytes(disk.free_bytes)}"
+            )
+
+        # Network
+        net = snapshot.network
+        self._net_value.set_text(
+            f"↓{format_rate(net.rx_bytes_per_sec, short=True)}  ↑{format_rate(net.tx_bytes_per_sec, short=True)}"
+        )
+        iface_label = net.active_interface or "All"
+        peak_bps = max(
+            max(history.net_rx, default=0.0),
+            max(history.net_tx, default=0.0),
+        )
+        self._net_meta.set_text(
+            f"Interface: {iface_label}  •  "
+            f"Total: ↓{format_bytes(net.rx_total_bytes)}  ↑{format_bytes(net.tx_total_bytes)}  •  "
+            f"Peak: {format_rate(peak_bps, short=True)}"
+        )
+        self._net_chart.set_samples(history.net_rx, history.net_tx)
+
+        self._ensure_net_rows(snapshot)
+        for idx, iface in enumerate(net.interfaces):
+            name_lbl, rate_lbl = self._net_rows[idx]
+            state = "UP" if iface.is_up else "DOWN"
+            name_lbl.set_text(f"{iface.name}  [{state}]")
+            rate_lbl.set_text(
+                f"↓{format_rate(iface.rx_bytes_per_sec, short=True)}  "
+                f"↑{format_rate(iface.tx_bytes_per_sec, short=True)}   "
+                f"(Total ↓{format_bytes(iface.rx_total_bytes, short=True)} ↑{format_bytes(iface.tx_total_bytes, short=True)})"
             )

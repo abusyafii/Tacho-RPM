@@ -13,6 +13,7 @@ from tray_monitor.icon_renderer import (
     render_icon_pixmaps,
     render_menu_gauge_png,
     render_menu_logo_png,
+    render_menu_net_png,
     render_tray_image,
     rgba_image_to_argb32_bytes,
     save_static_app_icon,
@@ -67,6 +68,11 @@ class TestIconRenderer(unittest.TestCase):
             data = render_menu_gauge_png(pct)
             self.assertTrue(data.startswith(b"\x89PNG"))
         self.assertTrue(render_menu_logo_png().startswith(b"\x89PNG"))
+        idle_net = render_menu_net_png(0.0, 0.0)
+        active_net = render_menu_net_png(50_000.0, 20_000.0)
+        self.assertTrue(idle_net.startswith(b"\x89PNG"))
+        self.assertTrue(active_net.startswith(b"\x89PNG"))
+        self.assertNotEqual(idle_net, active_net)
         self.assertEqual(format_progress_bar(0.0, width=10), "░░░░░░░░░░")
         self.assertEqual(format_progress_bar(50.0, width=10), "█████░░░░░")
         self.assertEqual(format_progress_bar(100.0, width=10), "██████████")

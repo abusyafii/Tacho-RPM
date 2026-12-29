@@ -29,6 +29,8 @@ from tray_monitor import __bus_name__
 from tray_monitor.app import (
     ID_FORMAT_DETAILED,
     ID_FORMAT_ICON_ONLY,
+    ID_FORMAT_SHOW_NET,
+    ID_NET,
     ID_QUIT,
 )
 from tray_monitor.config import load_config
@@ -157,7 +159,7 @@ try:
     assert registered[0][1] == SNI_OBJECT_PATH, f"Unexpected SNI path: {registered}"
 
     label_compact = get_sni_prop("XAyatanaLabel")
-    assert "CPU" in label_compact and "RAM" in label_compact and "DSK" in label_compact, label_compact
+    assert "CPU" in label_compact and "RAM" in label_compact and "DSK" in label_compact and "↓" in label_compact, label_compact
 
     pixmaps = get_sni_prop("IconPixmap")
     assert len(pixmaps) == 2, f"Expected 2 pixmap sizes, got {len(pixmaps)}"
@@ -166,7 +168,7 @@ try:
 
     tooltip = get_sni_prop("ToolTip")
     assert tooltip[2] == "Tacho RM"
-    assert "CPU:" in tooltip[3] and "RAM:" in tooltip[3]
+    assert "CPU:" in tooltip[3] and "RAM:" in tooltip[3] and "Network" in tooltip[3]
 
     # 2. Verify DBusMenu GetLayout (exact call made by ubuntu-appindicators) including submenus
     layout_res = conn.call_sync(
@@ -185,7 +187,7 @@ try:
     assert root_layout[0] == 0
     assert len(root_layout[2]) >= 8, f"Expected full menu tree, got {len(root_layout[2])}"
     submenu_map = {child[0]: child for child in root_layout[2]}
-    assert 210 in submenu_map and len(submenu_map[210][2]) == 3, "Format submenu should have 3 options"
+    assert 210 in submenu_map and len(submenu_map[210][2]) == 5, "Format submenu should have 3 formats + sep + Show Network"
     assert 220 in submenu_map and len(submenu_map[220][2]) == 4, "Interval submenu should have 4 options"
 
     # 3. Verify GetGroupProperties & GetProperty & AboutToShow
@@ -194,7 +196,7 @@ try:
         MENU_OBJECT_PATH,
         DBUSMENU_INTERFACE,
         "GetGroupProperties",
-        GLib.Variant("(aias)", ([2, 3, 200], [])),
+        GLib.Variant("(aias)", ([2, 3, ID_NET, 200], [])),
         GLib.VariantType.new("(a(ia{sv}))"),
         Gio.DBusCallFlags.NONE,
         3000,
@@ -203,10 +205,13 @@ try:
     group_props = dict(props_res.unpack()[0])
     assert "CPU" in group_props[2]["label"] and "%" in group_props[2]["label"]
     assert "RAM" in group_props[3]["label"] and "%" in group_props[3]["label"]
+    assert "NET" in group_props[ID_NET]["label"] and "↓" in group_props[ID_NET]["label"] and "↑" in group_props[ID_NET]["label"]
     assert len(group_props[2]["label"]) <= 28, f"CPU label too wide: {group_props[2]['label']!r}"
     assert len(group_props[3]["label"]) <= 28, f"RAM label too wide: {group_props[3]['label']!r}"
+    assert len(group_props[ID_NET]["label"]) <= 28, f"NET label too wide: {group_props[ID_NET]['label']!r}"
     assert group_props[2]["enabled"] is True
     assert bytes(group_props[2]["icon-data"]).startswith(b"\x89PNG"), "CPU item must expose PNG icon-data"
+    assert bytes(group_props[ID_NET]["icon-data"]).startswith(b"\x89PNG"), "NET item must expose PNG icon-data"
     assert group_props[200]["type"] == "separator"
 
     prop_res = conn.call_sync(
@@ -251,6 +256,23 @@ try:
     label_detailed = get_sni_prop("XAyatanaLabel")
     assert "|" in label_detailed and "/" in label_detailed, f"Unexpected detailed label: {label_detailed}"
     assert load_config(base_dir=config_dir).label_format == "detailed"
+
+    # 4b. Toggle Show Network off via DBusMenu Event("clicked")
+    conn.call_sync(
+        __bus_name__,
+        MENU_OBJECT_PATH,
+        DBUSMENU_INTERFACE,
+        "Event",
+        GLib.Variant("(isvu)", (ID_FORMAT_SHOW_NET, "clicked", GLib.Variant("i", 0), 0)),
+        None,
+        Gio.DBusCallFlags.NONE,
+        3000,
+        None,
+    )
+    time.sleep(0.2)
+    label_no_net = get_sni_prop("XAyatanaLabel")
+    assert "↓" not in label_no_net and "↑" not in label_no_net, f"Network should be hidden: {label_no_net}"
+    assert load_config(base_dir=config_dir).show_net_in_tray is False
 
     # 5. Trigger format change to "icon-only"
     conn.call_sync(

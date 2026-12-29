@@ -24,7 +24,13 @@ class TestConfigAndAutostart(unittest.TestCase):
 
     def test_save_and_load_roundtrip(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            cfg = AppConfig(interval_seconds=5, label_format="detailed", primary_mount="/home")
+            cfg = AppConfig(
+                interval_seconds=5,
+                label_format="detailed",
+                primary_mount="/home",
+                show_net_in_tray=False,
+                primary_net_interface="wlp3s0",
+            )
             self.assertTrue(save_config(cfg, base_dir=tmp))
             loaded = load_config(base_dir=tmp)
             self.assertEqual(loaded, cfg)

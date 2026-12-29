@@ -25,6 +25,8 @@ class AppConfig:
     interval_seconds: int = 2
     label_format: str = "compact"
     primary_mount: str = "/"
+    show_net_in_tray: bool = True
+    primary_net_interface: str = "auto"
 
     def sanitize(self) -> "AppConfig":
         if not isinstance(self.interval_seconds, int) or self.interval_seconds < 1:
@@ -37,6 +39,11 @@ class AppConfig:
 
         if not isinstance(self.primary_mount, str) or not self.primary_mount.strip():
             self.primary_mount = "/"
+
+        self.show_net_in_tray = bool(self.show_net_in_tray)
+
+        if not isinstance(self.primary_net_interface, str) or not self.primary_net_interface.strip():
+            self.primary_net_interface = "auto"
         return self
 
 
@@ -65,6 +72,8 @@ def load_config(base_dir: Optional[str] = None) -> AppConfig:
             interval_seconds=int(raw.get("interval_seconds", 2)),
             label_format=str(raw.get("label_format", "compact")),
             primary_mount=str(raw.get("primary_mount", "/")),
+            show_net_in_tray=bool(raw.get("show_net_in_tray", True)),
+            primary_net_interface=str(raw.get("primary_net_interface", "auto")),
         )
         return cfg.sanitize()
     except (OSError, ValueError, TypeError) as exc:
@@ -102,7 +111,7 @@ def render_desktop_entry(exec_path: str, icon_path: str, autostart: bool = False
         "[Desktop Entry]",
         "Type=Application",
         f"Name={__app_name__}",
-        "Comment=Real-time CPU, RAM, and Storage usage monitor in the system tray",
+        "Comment=Real-time CPU, RAM, Storage, and Network monitor in the system tray",
         f"Exec={exec_path}",
         f"Icon={icon_path}",
         "Terminal=false",

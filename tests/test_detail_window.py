@@ -5,7 +5,7 @@ import unittest
 
 import cairo
 
-from tray_monitor.detail_window import CSS_STYLE, SparklineChart
+from tray_monitor.detail_window import CSS_STYLE, DualSparklineChart, SparklineChart
 
 
 class TestDetailWindowCairo(unittest.TestCase):
@@ -38,6 +38,24 @@ class TestDetailWindowCairo(unittest.TestCase):
         self.assertFalse(SparklineChart._on_draw(chart, None, cr))
 
         # Verify actual non-zero pixels were drawn onto the Cairo surface
+        buf = bytes(surface.get_data())
+        self.assertGreater(sum(1 for b in buf if b != 0), 1000)
+
+    def test_dual_sparkline_cairo_rendering(self) -> None:
+        """Verify DualSparklineChart renders RX/TX curves onto a Cairo ImageSurface."""
+        surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, 320, 72)
+        cr = cairo.Context(surface)
+
+        chart = DualSparklineChart.__new__(DualSparklineChart)
+        chart._rx_rgb = (0.22, 0.74, 0.97)
+        chart._tx_rgb = (0.96, 0.62, 0.04)
+        chart._maxlen = 60
+        chart.get_allocation = lambda: SimpleNamespace(width=320, height=72)
+
+        chart._rx_samples = [0.0, 12_000.0, 150_000.0, 2_400_000.0, 900_000.0]
+        chart._tx_samples = [0.0, 4_000.0, 60_000.0, 320_000.0, 180_000.0]
+        self.assertFalse(DualSparklineChart._on_draw(chart, None, cr))
+
         buf = bytes(surface.get_data())
         self.assertGreater(sum(1 for b in buf if b != 0), 1000)
 

@@ -8,13 +8,17 @@ from tray_monitor.metrics import (
     DiskMetrics,
     MemoryMetrics,
     MetricsHistory,
+    NetInterfaceMetrics,
+    NetworkMetrics,
     ResourceSnapshot,
     SystemMetricsCollector,
     compute_cpu_percent,
     format_bytes,
+    format_rate,
     format_tray_label,
     parse_proc_meminfo,
     parse_proc_mounts,
+    parse_proc_net_dev,
     parse_proc_stat,
 )
 
@@ -48,6 +52,16 @@ tmpfs /run tmpfs rw,nosuid,nodev 0 0
 /dev/sda3 /home/user/.cache ext4 rw,relatime 0 0
 /dev/sda1 /boot/efi vfat rw,relatime 0 0
 /dev/sdb1 /mnt/My\\040Data ext4 rw,relatime 0 0
+"""
+
+SAMPLE_PROC_NET_DEV = """\
+Inter-|   Receive                                                |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+    lo:  123456    1000    0    0    0     0          0         0   123456    1000    0    0    0     0       0          0
+docker0:   9999      10    0    0    0     0          0         0     8888      10    0    0    0     0       0          0
+veth12ab:  5555       5    0    0    0     0          0         0     4444       5    0    0    0     0       0          0
+wlp3s0: 1048576     900    0    0    0     0          0         0   524288     400    0    0    0     0       0          0
+enp0s25:      0       0    0    0    0     0          0         0        0       0    0    0    0     0       0          0
 """
 
 
@@ -115,10 +129,34 @@ class TestMetricsParsing(unittest.TestCase):
                 DiskMetrics("/dev/sda1", "/", "ext4", 500 * 1024**3, 300 * 1024**3, 200 * 1024**3, 60.0),
             ),
             primary_disk=DiskMetrics("/dev/sda1", "/", "ext4", 500 * 1024**3, 300 * 1024**3, 200 * 1024**3, 60.0),
+            network=NetworkMetrics(
+                rx_bytes_per_sec=120 * 1024,
+                tx_bytes_per_sec=18 * 1024,
+                rx_total_bytes=10 * 1024**2,
+                tx_total_bytes=2 * 1024**2,
+                active_interface="wlp3s0",
+            ),
         )
-        self.assertEqual(format_tray_label(snap, "compact"), "CPU 15%  RAM 50%  DSK 60%")
-        self.assertEqual(format_tray_label(snap, "detailed"), "CPU 15% | RAM 4.0G/8.0G | DSK 300G/500G")
+        self.assertEqual(format_tray_label(snap, "compact", show_net=False), "CPU 15%  RAM 50%  DSK 60%")
+        self.assertEqual(format_tray_label(snap, "compact", show_net=True), "CPU 15%  RAM 50%  DSK 60%  ↓120K ↑18K")
+        self.assertEqual(
+            format_tray_label(snap, "detailed", show_net=True),
+            "CPU 15% | RAM 4.0G/8.0G | DSK 300G/500G | ↓120K/s ↑18K/s",
+        )
         self.assertEqual(format_tray_label(snap, "icon-only"), "")
+
+    def test_parse_proc_net_dev_and_format_rate(self) -> None:
+        parsed = parse_proc_net_dev(SAMPLE_PROC_NET_DEV)
+        self.assertEqual(sorted(parsed.keys()), ["enp0s25", "wlp3s0"])
+        self.assertEqual(parsed["wlp3s0"].rx_bytes, 1048576)
+        self.assertEqual(parsed["wlp3s0"].tx_bytes, 524288)
+
+        self.assertEqual(format_rate(0.0), "0 B/s")
+        self.assertEqual(format_rate(0.0, short=True, compact_unit=True), "0K")
+        self.assertEqual(format_rate(512.0, short=True), "512B/s")
+        self.assertEqual(format_rate(42 * 1024.0, short=True), "42K/s")
+        self.assertEqual(format_rate(3.2 * 1024**2, short=True), "3.2M/s")
+        self.assertEqual(format_rate(3.2 * 1024**2, short=False), "3.2 MiB/s")
 
     def test_live_collector_and_history(self) -> None:
         collector = SystemMetricsCollector(history_size=3)
@@ -128,9 +166,13 @@ class TestMetricsParsing(unittest.TestCase):
             self.assertLessEqual(snap.cpu.percent, 100.0)
             self.assertGreater(snap.memory.total_bytes, 0)
             self.assertGreater(len(snap.disks), 0)
+            self.assertGreaterEqual(snap.network.rx_bytes_per_sec, 0.0)
+            self.assertGreaterEqual(snap.network.tx_bytes_per_sec, 0.0)
         self.assertEqual(len(collector.history.cpu), 3)
         self.assertEqual(len(collector.history.ram), 3)
         self.assertEqual(len(collector.history.disk), 3)
+        self.assertEqual(len(collector.history.net_rx), 3)
+        self.assertEqual(len(collector.history.net_tx), 3)
 
 
 if __name__ == "__main__":
