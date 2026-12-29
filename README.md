@@ -8,6 +8,7 @@
 Real-time CPU, RAM, Storage, Network, and Process monitoring — zero `pip` dependencies, Wayland & X11 ready.
 
 [![Version](https://img.shields.io/badge/Version-2.0.0-ff5c1f?style=flat-square)](#overview)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.8%2B-3776ab?style=flat-square&logo=python&logoColor=white)](#requirements)
 [![Platform](https://img.shields.io/badge/Linux-Wayland%20%7C%20X11-111827?style=flat-square&logo=linux&logoColor=white)](#desktop-compatibility)
 [![Zero Deps](https://img.shields.io/badge/Dependencies-Zero%20pip%20packages-10b981?style=flat-square)](#requirements)
@@ -247,3 +248,10 @@ The test suite covers `/proc` resource & process parsing, Btrfs subvolumes, ARGB
 ```bash
 python3 -m unittest discover -s tests -v
 ```
+
+---
+
+## Author & License
+
+Created and maintained by **[Abu Syafii (@abusyafii)](https://github.com/abusyafii)**.  
+Released under the [MIT License](LICENSE).

@@ -7,6 +7,8 @@ name = "tacho-rpm"
 version = "2.0.0"
 description = "Tacho-RPM — Resources & Processes Monitor for the Linux system tray (Wayland & X11)"
 readme = "README.md"
+license = { file = "LICENSE" }
+authors = [{ name = "Abu Syafii", email = "119866608+abusyafii@users.noreply.github.com" }]
 requires-python = ">=3.8"
 dependencies = []
 keywords = ["linux", "system-tray", "resource-monitor", "process-monitor", "dbus", "gtk3", "wayland"]

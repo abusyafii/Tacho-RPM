@@ -76,7 +76,7 @@ Priority: optional
 Architecture: ${ARCH}
 Installed-Size: ${INSTALLED_SIZE}
 Depends: python3 (>= 3.8), python3-gi, gir1.2-gtk-3.0, python3-cairo, python3-pil
-Maintainer: Tacho-RPM Contributors <noreply@github.com>
+Maintainer: Abu Syafii <119866608+abusyafii@users.noreply.github.com>
 Description: Tacho-RPM — Linux Resources & Processes Monitor
  Lightweight real-time CPU, RAM, Storage, Network, and Process monitor
  built natively for Wayland and X11 system trays using StatusNotifierItem,
