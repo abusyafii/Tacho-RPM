@@ -20,6 +20,8 @@ class TestDetailWindowCairo(unittest.TestCase):
         self.assertIn(".rm-card", text)
         self.assertIn("level-crit", text)
         self.assertIn(".rm-proc-tree", text)
+        self.assertIn("#111214", text)
+        self.assertIn("#ff5c1f", text)
 
     def test_sparkline_cairo_rendering(self) -> None:
         """Verify SparklineChart._on_draw renders cleanly onto a Cairo ImageSurface."""

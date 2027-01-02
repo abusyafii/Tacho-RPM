@@ -30,66 +30,101 @@ from .metrics import (
 
 
 CSS_STYLE = b"""
+/* Tacho Carbon theme - aligned with the Matte Obsidian + Signal Orange logo */
 window.rm-window {
-    background-color: #0f172a;
-    color: #e2e8f0;
+    background-color: #111214;
+    color: #f2f5f7;
+}
+headerbar.rm-header {
+    background-color: #16181c;
+    background-image: none;
+    border-bottom: 1px solid #2a2d34;
+    color: #f2f5f7;
+    box-shadow: none;
+}
+headerbar.rm-header stackswitcher button {
+    background-color: #111214;
+    background-image: none;
+    border: 1px solid #2a2d34;
+    color: #9ca3af;
+    box-shadow: none;
+}
+headerbar.rm-header stackswitcher button:checked {
+    background-color: #ff5c1f;
+    border-color: #ff5c1f;
+    color: #ffffff;
 }
 .rm-card {
-    background-color: #1e293b;
-    border: 1px solid #334155;
+    background-color: #1a1c20;
+    border: 1px solid #2a2d34;
     border-radius: 10px;
     padding: 12px 14px;
 }
 .rm-section-title {
     font-weight: 700;
     font-size: 13px;
-    color: #94a3b8;
+    color: #9ca3af;
 }
 .rm-big-value {
     font-weight: 800;
     font-size: 20px;
-    color: #f8fafc;
+    color: #f2f5f7;
 }
 .rm-meta {
     font-size: 12px;
-    color: #94a3b8;
+    color: #9ca3af;
 }
 .rm-disk-title {
     font-weight: 600;
     font-size: 12px;
-    color: #e2e8f0;
+    color: #f2f5f7;
 }
 .rm-core-label {
     font-size: 11px;
-    color: #cbd5e1;
+    color: #d1d5db;
 }
 .rm-proc-tree {
-    background-color: #0f172a;
-    color: #e2e8f0;
+    background-color: #131518;
+    color: #f2f5f7;
     font-size: 12px;
 }
 .rm-proc-tree:selected {
-    background-color: #0284c7;
+    background-color: #ff5c1f;
     color: #ffffff;
 }
 button.rm-btn-warn {
-    background-color: #b45309;
+    background-color: #d97706;
+    background-image: none;
+    border: 1px solid #b45309;
     color: #ffffff;
     border-radius: 6px;
 }
+button.rm-btn-warn:hover {
+    background-color: #b45309;
+}
 button.rm-btn-danger {
-    background-color: #b91c1c;
+    background-color: #dc2626;
+    background-image: none;
+    border: 1px solid #b91c1c;
     color: #ffffff;
     border-radius: 6px;
+}
+button.rm-btn-danger:hover {
+    background-color: #b91c1c;
 }
 progressbar trough {
     min-height: 7px;
     border-radius: 4px;
-    background-color: #0f172a;
+    background-color: #111214;
+    border: 1px solid #2a2d34;
+    box-shadow: none;
 }
 progressbar progress {
     min-height: 7px;
     border-radius: 4px;
+    border: none;
+    background-image: none;
+    box-shadow: none;
 }
 progressbar.level-ok progress {
     background-color: #22c55e;
@@ -180,7 +215,7 @@ class SparklineChart(Gtk.DrawingArea):
         plot_w = max(1.0, w - 2 * pad_x)
         plot_h = max(1.0, h - 2 * pad_y)
 
-        # Rounded dark chart background
+        # Rounded dark chart background (Tacho Carbon #131518 / border #2a2d34)
         r = 6.0
         cr.new_sub_path()
         cr.arc(w - r, r, r, -1.5708, 0)
@@ -188,14 +223,14 @@ class SparklineChart(Gtk.DrawingArea):
         cr.arc(r, h - r, r, 1.5708, 3.1416)
         cr.arc(r, r, r, 3.1416, 4.7124)
         cr.close_path()
-        cr.set_source_rgba(0.059, 0.090, 0.165, 1.0)
+        cr.set_source_rgba(0.075, 0.082, 0.094, 1.0)
         cr.fill_preserve()
-        cr.set_source_rgba(0.20, 0.255, 0.333, 0.8)
+        cr.set_source_rgba(0.165, 0.176, 0.204, 0.9)
         cr.set_line_width(1.0)
         cr.stroke()
 
         # Subtle horizontal grid lines (25%, 50%, 75%)
-        cr.set_source_rgba(0.39, 0.45, 0.55, 0.22)
+        cr.set_source_rgba(0.612, 0.639, 0.686, 0.16)
         cr.set_line_width(1.0)
         for frac in (0.25, 0.5, 0.75):
             gy = pad_y + plot_h * (1.0 - frac)
@@ -255,8 +290,8 @@ class DualSparklineChart(Gtk.DrawingArea):
 
     def __init__(
         self,
-        rx_rgb: Tuple[float, float, float] = (0.22, 0.74, 0.97),
-        tx_rgb: Tuple[float, float, float] = (0.96, 0.62, 0.04),
+        rx_rgb: Tuple[float, float, float] = (0.220, 0.741, 0.973),
+        tx_rgb: Tuple[float, float, float] = (1.0, 0.361, 0.122),
         maxlen: int = 60,
     ) -> None:
         super().__init__()
@@ -333,7 +368,7 @@ class DualSparklineChart(Gtk.DrawingArea):
         plot_w = max(1.0, w - 2 * pad_x)
         plot_h = max(1.0, h - 2 * pad_y)
 
-        # Rounded dark chart background
+        # Rounded dark chart background (Tacho Carbon #131518 / border #2a2d34)
         r = 6.0
         cr.new_sub_path()
         cr.arc(w - r, r, r, -1.5708, 0)
@@ -341,14 +376,14 @@ class DualSparklineChart(Gtk.DrawingArea):
         cr.arc(r, h - r, r, 1.5708, 3.1416)
         cr.arc(r, r, r, 3.1416, 4.7124)
         cr.close_path()
-        cr.set_source_rgba(0.059, 0.090, 0.165, 1.0)
+        cr.set_source_rgba(0.075, 0.082, 0.094, 1.0)
         cr.fill_preserve()
-        cr.set_source_rgba(0.20, 0.255, 0.333, 0.8)
+        cr.set_source_rgba(0.165, 0.176, 0.204, 0.9)
         cr.set_line_width(1.0)
         cr.stroke()
 
         # Subtle horizontal grid lines
-        cr.set_source_rgba(0.39, 0.45, 0.55, 0.22)
+        cr.set_source_rgba(0.612, 0.639, 0.686, 0.16)
         cr.set_line_width(1.0)
         for frac in (0.25, 0.5, 0.75):
             gy = pad_y + plot_h * (1.0 - frac)
@@ -409,6 +444,7 @@ class DetailMonitorWindow(Gtk.Window):
 
         # HeaderBar with StackSwitcher
         header = Gtk.HeaderBar()
+        header.get_style_context().add_class("rm-header")
         header.set_show_close_button(True)
         header.props.title = __app_name__
         header.props.subtitle = f"{__app_subtitle__} (v{__version__})"
@@ -461,7 +497,7 @@ class DetailMonitorWindow(Gtk.Window):
         self._cpu_meta.get_style_context().add_class("rm-meta")
         cpu_card.pack_start(self._cpu_meta, False, False, 0)
 
-        self._cpu_chart = SparklineChart(line_rgb=(0.22, 0.74, 0.97))
+        self._cpu_chart = SparklineChart(line_rgb=(1.0, 0.361, 0.122))
         cpu_card.pack_start(self._cpu_chart, False, False, 4)
 
         self._cores_grid = Gtk.Grid()
@@ -488,7 +524,7 @@ class DetailMonitorWindow(Gtk.Window):
         self._ram_meta.get_style_context().add_class("rm-meta")
         ram_card.pack_start(self._ram_meta, False, False, 0)
 
-        self._ram_chart = SparklineChart(line_rgb=(0.66, 0.33, 0.97))
+        self._ram_chart = SparklineChart(line_rgb=(0.220, 0.741, 0.973))
         ram_card.pack_start(self._ram_chart, False, False, 4)
 
         self._ram_bar = Gtk.ProgressBar()
