@@ -1,6 +1,6 @@
 """GTK 3 + Cairo live resource & process monitor detail window.
 
-Opened on demand from the tray dropdown menu ("Detail Monitor" / "Processes")
+Opened on demand from the tray dropdown menu ("Dashboard" / live metric rows)
 or via the `--window` / `--processes` CLI flags. Closing the window hides it
 without exiting the tray monitor.
 """

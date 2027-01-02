@@ -34,7 +34,7 @@ The result is a crisp, responsive tray indicator that works out of the box on **
   - **Detailed Capacity**: `CPU 14% | RAM 4.0G/7.6G | DSK 299G/457G | ↓120K/s ↑18K/s`
   - **Icon Only**: Keeps your top panel ultra-clean
   - **Toggle Network in Tray**: Show or hide live `↓ / ↑` speeds in the top bar directly from `Label ▸ Show Network` (width guide adjusts dynamically)
-- **Compact, Scannable Dropdown Menu** — Tightly spaced live rows for CPU, RAM, Swap, mounted Storage partitions (including Btrfs/ZFS subvolumes), Network throughput (`↓ / ↑`), and live Process summary (`PRC`) with 6-block progress bars (`████░░`), color-coded radial ring indicators, top-5 `Processes ▸` live submenu, and quick controls.
+- **Compact, Scannable Dropdown Menu** — Tightly spaced live rows for CPU, RAM, Swap, mounted Storage partitions (including Btrfs/ZFS subvolumes), Network throughput (`↓ / ↑`), and live Process summary (`PRC`) with 6-block progress bars (`████░░`), color-coded radial ring indicators, and quick controls.
 - **GTK3 + Cairo Resources & Processes Dashboard** — Two-tab live monitor window:
   - **Resources Tab**: 60-sample rolling sparkline charts (CPU, RAM, auto-scaling dual-series Download/Upload Network), per-core CPU bars, memory/cache/swap breakdown, partition list, and per-interface network stats.
   - **Processes Tab**: Real-time process table (PID, Name, User, State, CPU %, Memory, RAM %, Threads, Command) with live search/filter, clickable column sorting (CPU, Memory, PID, Name), selection preservation across refreshes, and safe **Terminate (`SIGTERM`)** / **Force Kill (`SIGKILL`)** actions with confirmation dialogs.
@@ -51,8 +51,7 @@ DSK 69% ████░░ 299G/457G  [Ring]
 NET ↓1.2M/s ↑240K/s       [↓ ↑ ]
 PRC 214  firefox 18%      [≡   ]
 ────────────────────────────────
-Detail Monitor
-Processes ▸
+Dashboard
 Label     ▸
 Interval  ▸
 Alerts

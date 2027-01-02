@@ -32,9 +32,9 @@ from tray_monitor.app import (
     ID_FORMAT_ICON_ONLY,
     ID_FORMAT_SHOW_NET,
     ID_NET,
+    ID_OPEN_WINDOW,
     ID_PROC,
     ID_QUIT,
-    ID_TOP_PROC_MENU,
 )
 from tray_monitor.config import load_config
 from tray_monitor.dbus_sni import (
@@ -175,7 +175,7 @@ try:
     assert tooltip[2] == "Tacho-RPM"
     assert "CPU:" in tooltip[3] and "RAM:" in tooltip[3] and "Network" in tooltip[3] and "Processes:" in tooltip[3]
 
-    # 2. Verify DBusMenu GetLayout including Processes, Format, and Interval submenus
+    # 2. Verify DBusMenu GetLayout including Format and Interval submenus
     layout_res = conn.call_sync(
         __bus_name__,
         MENU_OBJECT_PATH,
@@ -190,9 +190,8 @@ try:
     revision, root_layout = layout_res.unpack()
     assert revision >= 1
     assert root_layout[0] == 0
-    assert len(root_layout[2]) >= 10, f"Expected full menu tree, got {len(root_layout[2])}"
+    assert len(root_layout[2]) >= 9, f"Expected full menu tree, got {len(root_layout[2])}"
     submenu_map = {child[0]: child for child in root_layout[2]}
-    assert ID_TOP_PROC_MENU in submenu_map and len(submenu_map[ID_TOP_PROC_MENU][2]) == 6, "Processes submenu should have 5 top slots + Open Process Monitor"
     assert 210 in submenu_map and len(submenu_map[210][2]) == 5, "Format submenu should have 3 formats + sep + Show Network"
     assert 220 in submenu_map and len(submenu_map[220][2]) == 4, "Interval submenu should have 4 options"
 
@@ -202,13 +201,14 @@ try:
         MENU_OBJECT_PATH,
         DBUSMENU_INTERFACE,
         "GetGroupProperties",
-        GLib.Variant("(aias)", ([2, 3, ID_NET, ID_PROC, 200], [])),
+        GLib.Variant("(aias)", ([2, 3, ID_NET, ID_PROC, 200, ID_OPEN_WINDOW], [])),
         GLib.VariantType.new("(a(ia{sv}))"),
         Gio.DBusCallFlags.NONE,
         3000,
         None,
     )
     group_props = dict(props_res.unpack()[0])
+    assert group_props[ID_OPEN_WINDOW]["label"] == "Dashboard"
     assert "CPU" in group_props[2]["label"] and "%" in group_props[2]["label"]
     assert "RAM" in group_props[3]["label"] and "%" in group_props[3]["label"]
     assert "NET" in group_props[ID_NET]["label"] and "↓" in group_props[ID_NET]["label"] and "↑" in group_props[ID_NET]["label"]

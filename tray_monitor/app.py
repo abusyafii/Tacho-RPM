@@ -56,9 +56,6 @@ ID_PROC = 6
 ID_DISK_BASE = 100       # 100..199 for mounted disk rows
 ID_SEP_ACTIONS = 200
 ID_OPEN_WINDOW = 201
-ID_OPEN_PROCESSES = 202
-ID_TOP_PROC_MENU = 203
-ID_TOP_PROC_BASE = 204   # 204..208 for top 5 live process slots
 ID_FORMAT_MENU = 210
 ID_FORMAT_COMPACT = 211
 ID_FORMAT_DETAILED = 212
@@ -77,8 +74,6 @@ ID_ALERTS = 301
 ID_SEP_QUIT = 310
 ID_REFRESH = 311
 ID_QUIT = 312
-
-TOP_PROC_SLOTS = 5
 
 
 def label_guide_for(mode: str, show_net: bool = True) -> str:
@@ -343,35 +338,9 @@ class TrayResourceMonitorApp:
         items.append(
             MenuItem(
                 item_id=ID_OPEN_WINDOW,
-                label="Detail Monitor",
+                label="Dashboard",
                 icon_name="utilities-system-monitor-symbolic",
                 on_click=lambda: self.open_detail_window(tab="resources"),
-            )
-        )
-
-        # Top Processes submenu (fixed slots updated smoothly in-place)
-        top_proc_labels = self._format_top_proc_slots(snapshot)
-        top_proc_children = [
-            MenuItem(
-                item_id=ID_TOP_PROC_BASE + idx,
-                label=top_proc_labels[idx],
-                on_click=self.open_process_monitor,
-            )
-            for idx in range(TOP_PROC_SLOTS)
-        ]
-        top_proc_children.append(
-            MenuItem(
-                item_id=ID_OPEN_PROCESSES,
-                label="Open Process Monitor...",
-                icon_name="system-run-symbolic",
-                on_click=self.open_process_monitor,
-            )
-        )
-        items.append(
-            MenuItem(
-                item_id=ID_TOP_PROC_MENU,
-                label="Processes",
-                children=top_proc_children,
             )
         )
 
@@ -585,21 +554,6 @@ class TrayResourceMonitorApp:
         return f"PRC {ps.total_count} active"
 
     @staticmethod
-    def _format_top_proc_slots(snapshot: ResourceSnapshot) -> List[str]:
-        top = snapshot.processes.top_cpu(TOP_PROC_SLOTS)
-        labels: List[str] = []
-        for idx in range(TOP_PROC_SLOTS):
-            if idx < len(top):
-                p = top[idx]
-                name = p.name if len(p.name) <= 14 else (p.name[:13] + "…")
-                labels.append(
-                    f"{name:<14} {p.cpu_percent:4.1f}%  {format_bytes(p.memory_bytes, short=True)}"
-                )
-            else:
-                labels.append("—")
-        return labels
-
-    @staticmethod
     def _format_tooltip_body(snapshot: ResourceSnapshot) -> str:
         lines = [
             f"CPU: {snapshot.cpu.percent:.1f}% (Load {snapshot.cpu.load_avg[0]:.2f})",
@@ -667,8 +621,6 @@ class TrayResourceMonitorApp:
                     ID_NET: self._format_net_menu(snapshot),
                     ID_PROC: self._format_proc_menu(snapshot),
                 }
-                for idx, slot_label in enumerate(self._format_top_proc_slots(snapshot)):
-                    label_updates[ID_TOP_PROC_BASE + idx] = slot_label
                 icon_updates = {
                     ID_CPU: render_menu_gauge_png(snapshot.cpu.percent),
                     ID_RAM: render_menu_gauge_png(snapshot.memory.percent),
